@@ -9,6 +9,9 @@ use std::sync::Arc;
 
 use laravel::db::{AnyRow, Decode, FromRow, Value};
 use laravel::model::Model;
+use laravel::numeric::Decimal;
+use laravel::time::Timestamp;
+use laravel::time::civil::{Date, DateTime, Time};
 use serde::de::DeserializeOwned;
 
 /// The alias of the first column of the far parent's key in an eager load, as the PHP package's.
@@ -37,8 +40,10 @@ pub(crate) enum MatchKey {
 
 impl Decode for MatchKey {
     fn decode(row: &AnyRow, index: usize) -> laravel::Result<Self> {
+        // An unsigned key above `i64::MAX` reads as its decimal text, as `match_key` gives it.
         i64::decode(row, index)
             .map(Self::Integer)
+            .or_else(|_| u64::decode(row, index).map(|value| Self::Text(value.to_string())))
             .or_else(|_| String::decode(row, index).map(Self::Text))
     }
 }
@@ -85,9 +90,16 @@ pub(crate) fn column_value<M: Model>(model: &M, column: &str) -> laravel::Result
         })
 }
 
-/// One column of a pivot row, read as the first of an integer, a float, text, a boolean or bytes
-/// that it decodes as.
+/// One column of a pivot row, read as the first of an integer, a float, text, a decimal, a
+/// boolean, a timestamp, a date and time, a date, a time, JSON or bytes that it decodes as.
 struct PivotValue(serde_json::Value);
+
+impl PivotValue {
+    /// A value read as its text, `NULL` as `null`.
+    fn text(value: Option<impl fmt::Display>) -> Self {
+        Self(value.map_or(serde_json::Value::Null, |value| value.to_string().into()))
+    }
+}
 
 impl Decode for PivotValue {
     const NULLABLE: bool = true;
@@ -102,8 +114,28 @@ impl Decode for PivotValue {
         if let Ok(value) = Option::<String>::decode(row, index) {
             return Ok(Self(value.map_or(serde_json::Value::Null, Into::into)));
         }
+        // After `String`, so that it only reads the decimal columns text can't, and never
+        // rewrites a text column that looks like a number.
+        if let Ok(value) = Option::<Decimal>::decode(row, index) {
+            return Ok(Self::text(value));
+        }
         if let Ok(value) = Option::<bool>::decode(row, index) {
             return Ok(Self(value.map_or(serde_json::Value::Null, Into::into)));
+        }
+        if let Ok(value) = Option::<Timestamp>::decode(row, index) {
+            return Ok(Self::text(value));
+        }
+        if let Ok(value) = Option::<DateTime>::decode(row, index) {
+            return Ok(Self::text(value));
+        }
+        if let Ok(value) = Option::<Date>::decode(row, index) {
+            return Ok(Self::text(value));
+        }
+        if let Ok(value) = Option::<Time>::decode(row, index) {
+            return Ok(Self::text(value));
+        }
+        if let Ok(value) = Option::<serde_json::Value>::decode(row, index) {
+            return Ok(Self(value.unwrap_or(serde_json::Value::Null)));
         }
         Option::<Vec<u8>>::decode(row, index)
             .map(|value| Self(value.map_or(serde_json::Value::Null, Into::into)))
@@ -159,8 +191,10 @@ impl Pivot {
 
     /// The value of `column`, deserialized as `T`.
     ///
-    /// Columns are read as an integer, a float, text, a boolean or bytes, in that order, so a
-    /// SQLite boolean reads as `0` or `1` and a date as its text.
+    /// Columns are read as the first of an integer, a float, text, a decimal (as its text), a
+    /// boolean, a timestamp, a date and time, a date or a time (each as its ISO 8601 text), JSON
+    /// or bytes that they decode as, so a SQLite boolean reads as `0` or `1` and a date as its
+    /// text on every database.
     ///
     /// # Errors
     ///

@@ -11,12 +11,37 @@ use std::sync::{Arc, Mutex};
 use laravel::Application;
 use laravel::db::{self, Values, col};
 use laravel::model::model;
+use laravel::numeric::Decimal;
+use laravel::str::Uuid;
 use laravel::time::Timestamp;
 use laravel_has_many_deep::{CompositeKey, FromRelations, HasManyDeep, HasOneDeep, Key, Through};
 
 #[model]
 pub struct Country {
     pub id: i64,
+}
+
+#[model]
+pub struct Locker {
+    pub id: Uuid,
+    pub user_id: i64,
+}
+
+#[model]
+pub struct LockerItem {
+    pub id: i64,
+    pub locker_id: Uuid,
+}
+
+#[model]
+pub struct Vault {
+    pub id: u64,
+}
+
+#[model]
+pub struct VaultItem {
+    pub id: i64,
+    pub vault_id: u64,
 }
 
 #[model]
@@ -38,6 +63,26 @@ pub struct Comment {
     pub id: i64,
     pub post_id: i64,
     pub parent_id: Option<i64>,
+}
+
+/// `countries` on a connection the tests don't configure.
+#[model(table = "countries", connection = "missing")]
+pub struct MissingCountry {
+    pub id: i64,
+}
+
+/// `posts` on a connection the tests don't configure.
+#[model(table = "posts", connection = "missing")]
+pub struct MissingPost {
+    pub id: i64,
+    pub user_id: i64,
+}
+
+/// `comments` on another connection the tests don't configure.
+#[model(table = "comments", connection = "other")]
+pub struct OtherComment {
+    pub id: i64,
+    pub post_id: i64,
 }
 
 #[model]
@@ -107,6 +152,11 @@ fn comments_as(alias: &str) -> Through {
 }
 
 impl Country {
+    /// Country -> users -> lockers (uuid keys) -> locker items.
+    pub fn locker_items() -> HasManyDeep<Country, LockerItem> {
+        HasManyDeep::new(LockerItem::query, [users(), Through::model::<Locker>()])
+    }
+
     pub fn comments() -> HasManyDeep<Country, Comment> {
         HasManyDeep::new(Comment::query, [users(), Through::model::<Post>()]).soft_deletes()
     }
@@ -509,7 +559,14 @@ pub async fn seed() -> laravel::Result<()> {
     insert("permissions", vec![owned(71, "role_id", 61)]).await?;
     insert(
         "role_user",
-        vec![Values::new().set("role_id", 61).set("user_id", 11)],
+        vec![
+            Values::new()
+                .set("role_id", 61)
+                .set("user_id", 11)
+                .set("expires_at", Some(EXPIRES_AT.parse::<Timestamp>()?))
+                .set("weight", Some("1.50".parse::<Decimal>()?))
+                .set("meta", Some(serde_json::json!({"level": 2}))),
+        ],
     )
     .await?;
     let like = |id: i64, kind: &str, likeable: i64, user: i64| {
@@ -575,8 +632,40 @@ pub async fn seed() -> laravel::Result<()> {
             employee(134, 51, 114),
         ],
     )
+    .await?;
+    let locker = |id: &str, user: i64| {
+        Ok::<_, laravel::Error>(
+            Values::new()
+                .set("id", id.parse::<Uuid>()?)
+                .set("user_id", user),
+        )
+    };
+    insert(
+        "lockers",
+        vec![locker(LOCKERS[0], 11)?, locker(LOCKERS[1], 12)?],
+    )
+    .await?;
+    let item = |id: i64, locker: &str| {
+        Ok::<_, laravel::Error>(
+            Values::new()
+                .set("id", id)
+                .set("locker_id", locker.parse::<Uuid>()?),
+        )
+    };
+    insert(
+        "locker_items",
+        vec![item(151, LOCKERS[0])?, item(152, LOCKERS[1])?],
+    )
     .await
 }
+
+/// The time `role_user`'s row expires.
+pub const EXPIRES_AT: &str = "2026-12-31T10:00:00Z";
+/// The keys of the `lockers` rows, of users 11 and 12.
+pub const LOCKERS: [&str; 2] = [
+    "0b9a6f2e-4d1c-4f3a-9e8b-1a2b3c4d5e6f",
+    "7c3e1d2a-8b4f-4e6d-a1c2-f3e4d5c6b7a8",
+];
 
 /// Record the SQL of every query from now on.
 pub fn record_queries() -> Arc<Mutex<Vec<String>>> {
@@ -659,6 +748,24 @@ macro_rules! scenario_tests {
             reversing_with_pivot_alias,
             custom_through_table,
             unresolvable_keys_fail,
+            existence_negated_with_null_keys,
+            count_of_ordered_relation,
+            count_through_parent_table_fails,
+            empty_composite_keys_fail,
+            alias_on_related_table_fails,
+            connection_is_used,
+            intermediate_from_other_table_fails,
+            has_one_deep_get_deep,
+            with_pivot_of_typed_columns,
+            pivot_like_column_is_ignored,
+            composite_eager_loading_of_many_parents,
+            intermediate_with_uuid_key,
+            connection_reaches_intermediates,
+            conflicting_connections_fail,
+            declared_connections_are_used,
+            intermediates_of_one_related_model_read_once,
+            unsigned_keys_above_i64,
+            intermediates_of_joined_query_function,
         );
     };
     ($attributes:tt app = $app:path; $($name:ident),+ $(,)?) => {

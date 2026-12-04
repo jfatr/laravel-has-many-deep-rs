@@ -41,6 +41,8 @@ pub struct Through {
     pub(crate) deleted_at: Option<String>,
     /// Whether the soft-delete filter is off, as `withTrashed`.
     pub(crate) trashed: bool,
+    /// The connection the model declares (`#[model(connection)]`).
+    pub(crate) connection: Option<&'static str>,
 }
 
 impl Through {
@@ -56,6 +58,7 @@ impl Through {
             morph: Some(M::META.morph.to_owned()),
             deleted_at: None,
             trashed: false,
+            connection: M::META.connection,
         }
     }
 
@@ -74,6 +77,7 @@ impl Through {
             morph: None,
             deleted_at: None,
             trashed: false,
+            connection: None,
         }
     }
 

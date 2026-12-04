@@ -53,12 +53,18 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
         .create("permissions", |table| {
             table.id();
             table.big_integer("role_id");
+            // Not in the PHP fixture: a column that looks like an alias of `with_pivot`.
+            table.big_integer("laravel_pivot_0_9").nullable();
         })
         .await?;
     tx.schema()
         .create("role_user", |table| {
             table.big_integer("role_id");
             table.big_integer("user_id");
+            // Not in the PHP fixture: pivot columns of other types.
+            table.timestamp("expires_at").nullable();
+            table.decimal("weight", 8, 2).nullable();
+            table.json("meta").nullable();
         })
         .await?;
     tx.schema()
@@ -104,6 +110,30 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             table.id();
             table.big_integer("team_id");
             table.big_integer("work_stream_id");
+        })
+        .await?;
+    // Not in the PHP fixture: keys of other types.
+    tx.schema()
+        .create("lockers", |table| {
+            table.uuid("id").primary();
+            table.big_integer("user_id");
+        })
+        .await?;
+    tx.schema()
+        .create("locker_items", |table| {
+            table.id();
+            table.uuid("locker_id");
+        })
+        .await?;
+    tx.schema()
+        .create("vaults", |table| {
+            table.big_integer("id").unsigned().primary();
+        })
+        .await?;
+    tx.schema()
+        .create("vault_items", |table| {
+            table.id();
+            table.big_integer("vault_id").unsigned();
         })
         .await
 }

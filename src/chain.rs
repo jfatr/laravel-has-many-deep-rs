@@ -7,6 +7,7 @@ use std::marker::PhantomData;
 use laravel::db::{IntoCondition, Order};
 use laravel::model::Model;
 
+use crate::deep::Connection;
 use crate::key::Key;
 use crate::spec::{Clause, Spec};
 use crate::through::{Through, snake_case};
@@ -65,6 +66,7 @@ pub struct FromRelations<P, L> {
     local: Vec<Key>,
     clauses: Vec<Clause>,
     query: Query<L>,
+    connection: Connection,
     _parent: PhantomData<fn() -> P>,
 }
 
@@ -93,6 +95,7 @@ impl<M: Model> FromRelations<M, M> {
             local: Vec::new(),
             clauses: Vec::new(),
             query: parent,
+            connection: Connection::Default,
             _parent: PhantomData,
         }
     }
@@ -121,6 +124,7 @@ impl<P: Model, L: Model> FromRelations<P, L> {
             local: self.local,
             clauses: self.clauses,
             query: related,
+            connection: self.connection,
             _parent: PhantomData,
         }
     }
@@ -277,10 +281,13 @@ impl<P: Model, L: Model> FromRelations<P, L> {
     }
 
     /// A deep relation of `L`, as concatenating a `HasManyDeep` in `hasManyDeepFromRelations`.
-    /// Its clauses and soft deletes come along; its pivots and intermediate models don't.
+    /// Its clauses, soft deletes and connection come along; its pivots and intermediate models
+    /// don't. A connection that differs from one an earlier relation named fails the queries:
+    /// see [`HasManyDeep::connection`].
     #[must_use]
     pub fn deep<N: Model>(mut self, relation: &HasManyDeep<L, N>) -> FromRelations<P, N> {
         self.clauses.extend(relation.spec.clauses.iter().cloned());
+        self.connection = self.connection.merge(relation.connection.clone());
         let spec = &relation.spec;
         let mut next = self.step(
             relation.query,
@@ -293,7 +300,8 @@ impl<P: Model, L: Model> FromRelations<P, L> {
     }
 
     /// Joins `L`'s table under `alias`, as a relation of an aliased model (`setAlias`) does in
-    /// the PHP package. Applies to an intermediate model, once a later step follows.
+    /// the PHP package. Only an intermediate model takes an alias: a later step must follow, or
+    /// the relation's queries fail with an error naming the table.
     #[must_use]
     pub fn alias(mut self, alias: impl Into<String>) -> Self {
         self.last = self.last.alias(alias);
@@ -337,7 +345,7 @@ impl<P: Model, L: Model> FromRelations<P, L> {
             intermediates: Vec::new(),
         };
         spec.resolve_defaults();
-        HasManyDeep::from_spec(spec, self.query)
+        HasManyDeep::from_spec(spec, self.query, self.connection)
     }
 
     /// The deep relation from `P` to one `L`.

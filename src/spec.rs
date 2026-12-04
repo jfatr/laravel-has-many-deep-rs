@@ -27,6 +27,8 @@ pub(crate) struct PivotColumns {
 pub(crate) struct IntermediateModel {
     /// The model's struct name, which finds its table among the intermediate tables.
     pub(crate) model: &'static str,
+    /// The table the model's own query reads.
+    pub(crate) table: &'static str,
     pub(crate) accessor: String,
 }
 
@@ -123,6 +125,15 @@ impl Spec {
         ))
     }
 
+    /// The error of a composite key of hop `hop` without columns, which would join on nothing.
+    fn empty_composite(&self, hop: usize) -> laravel::Error {
+        laravel::Error::msg(format!(
+            "the composite keys between `{}` and `{}` have no columns",
+            self.table(hop).table,
+            self.table(hop + 1).table
+        ))
+    }
+
     /// The join condition of hop `hop` (from 1), and the filters of its polymorphic keys.
     fn join_condition(&self, hop: usize) -> laravel::Result<(Condition, Vec<Condition>)> {
         let table = self.table(hop);
@@ -131,6 +142,9 @@ impl Spec {
         let (local, foreign) = match (&self.local[hop], &self.foreign[hop]) {
             (Key::Default, _) | (_, Key::Default) => return Err(self.unresolved(hop)),
             (Key::Composite(local), Key::Composite(foreign)) => {
+                if local.is_empty() {
+                    return Err(self.empty_composite(hop));
+                }
                 if local.len() != foreign.len() {
                     return Err(laravel::Error::msg(format!(
                         "the composite keys between `{}` and `{}` have different numbers of columns",
@@ -180,6 +194,17 @@ impl Spec {
 
     /// The first hop's columns.
     pub(crate) fn first_hop(&self) -> laravel::Result<FirstHop> {
+        // The parent's table is the outer query's and the related model's is its query's, both
+        // read under their own names: only intermediate tables can take an alias.
+        for (role, table) in [("parent", &self.parent), ("related", &self.related)] {
+            if let Some(alias) = &table.alias {
+                return Err(laravel::Error::msg(format!(
+                    "the deep relation's {role} table `{}` can't take the alias `{alias}`; only \
+                     intermediate tables can",
+                    table.table
+                )));
+            }
+        }
         if self.foreign.is_empty() {
             return Err(laravel::Error::msg("the deep relation has no relations"));
         }
@@ -195,7 +220,12 @@ impl Spec {
                 morph = Some(col(first.qualify(type_column)).eq(self.morph(0)?.to_owned()));
                 vec![first.qualify(id_column)]
             }
-            Key::Composite(columns) => columns.iter().map(|column| first.qualify(column)).collect(),
+            Key::Composite(columns) => {
+                if columns.is_empty() {
+                    return Err(self.empty_composite(0));
+                }
+                columns.iter().map(|column| first.qualify(column)).collect()
+            }
         };
         let parent = match &self.local[0] {
             Key::Default => return Err(self.unresolved(0)),
@@ -222,7 +252,20 @@ impl Spec {
 
     /// `query` with the joins of every hop after the first, their polymorphic filters, the
     /// soft-delete filters, and the definition's clauses.
-    pub(crate) fn join<R>(&self, mut query: Builder<R>) -> laravel::Result<Builder<R>> {
+    pub(crate) fn join<R>(&self, query: Builder<R>) -> laravel::Result<Builder<R>> {
+        let mut query = self.join_tables(query)?;
+        for clause in &self.clauses {
+            query = match clause {
+                Clause::Filter(condition) => query.filter(condition.clone()),
+                Clause::Order(order) => query.order_by(order.clone()),
+            };
+        }
+        Ok(query)
+    }
+
+    /// [`join`](Self::join) without the definition's clauses, which may name tables that only
+    /// the related model's query function joins.
+    pub(crate) fn join_tables<R>(&self, mut query: Builder<R>) -> laravel::Result<Builder<R>> {
         for hop in (1..=self.through.len()).rev() {
             let (condition, filters) = self.join_condition(hop)?;
             query = query.join(self.table(hop).source(), condition);
@@ -237,12 +280,6 @@ impl Spec {
             if let Some(column) = table.deleted_at_column().filter(|_| !table.trashed) {
                 query = query.filter(col(column).is_null());
             }
-        }
-        for clause in &self.clauses {
-            query = match clause {
-                Clause::Filter(condition) => query.filter(condition.clone()),
-                Clause::Order(order) => query.order_by(order.clone()),
-            };
         }
         Ok(query)
     }
@@ -259,13 +296,29 @@ impl Spec {
     }
 
     /// The intermediate table that holds the model `name`, as `with_intermediate` reads it.
-    pub(crate) fn intermediate_table(&self, name: &str) -> laravel::Result<&Through> {
-        self.through
+    ///
+    /// The model is read again with its own query, which reads its own table, so a table read
+    /// `from` another one fails rather than load other rows.
+    pub(crate) fn intermediate_table(
+        &self,
+        intermediate: &IntermediateModel,
+    ) -> laravel::Result<&Through> {
+        let name = intermediate.model;
+        let table = self
+            .through
             .iter()
             .find(|table| table.model == Some(name))
             .ok_or_else(|| {
                 laravel::Error::msg(format!("the deep relation doesn't pass through `{name}`"))
-            })
+            })?;
+        if table.table != intermediate.table {
+            return Err(laravel::Error::msg(format!(
+                "the deep relation reads `{name}` from `{}`, but its query reads `{}`, so \
+                 `with_intermediate` can't load it",
+                table.table, intermediate.table
+            )));
+        }
+        Ok(table)
     }
 
     /// The intermediate table named `name`, as `with_pivot` reads it.

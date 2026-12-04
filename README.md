@@ -152,18 +152,20 @@ laravel-rust models have no `SoftDeletes`, so a relation names its soft-deleting
 ### Intermediate and pivot columns
 
 ```rust,ignore
-let comments = Country::comments()
-    .with_intermediate(Post::query)              // withIntermediate(Post::class)
+// Country -> users -> role_user -> roles -> permissions
+let permissions = Country::permissions()
+    .with_intermediate(Role::query)              // withIntermediate(Role::class)
     .with_pivot("role_user", ["expires_at"])     // withPivot('role_user', ['expires_at'])
     .get_deep(&country)                          // or load_deep(&countries)
     .await?;
-let post: Option<&Post> = comments[0].intermediate::<Post>("post");
-let expires: Option<String> = comments[0].pivot("role_user").unwrap().get("expires_at")?;
-let typed: RoleUser = comments[0].pivot("role_user").unwrap().deserialize()?;
+let role: Option<&Role> = permissions[0].intermediate::<Role>("role");
+let expires: Option<String> = permissions[0].pivot("role_user").unwrap().get("expires_at")?;
+let typed: RoleUser = permissions[0].pivot("role_user").unwrap().deserialize()?;
 ```
 
 `Deep<R>` derefs to the related model. Intermediate models are read with one more query per
-model type, by key; pivot columns come with the related rows.
+model type (per 1000 intermediate models), whose keys a subquery of the relation selects; pivot
+columns come with the related rows.
 
 ## How it works
 
@@ -190,20 +192,21 @@ model type, by key; pivot columns come with the related rows.
 | Morph-many, morph-to-many, morphed-by-many hops (`[type, id]` keys) | ✓ | ✓ `Key::Morph`, `("type", "id").into()` |
 | Custom keys, `null` for the default | ✓ | ✓ `foreign_keys` / `local_keys`, `Key::Default` or `None` |
 | Composite keys (`CompositeKey`, Compoships) | ✓ | ✓ `CompositeKey` |
-| Table aliases (`Model::class.' as alias'`) | ✓ | ✓ `Through::alias` |
+| Table aliases (`Model::class.' as alias'`) | ✓ | ✓ `Through::alias` for intermediate tables |
 | Custom table (`Model::class.' from table'`) | ✓ | ✓ `Through::from` for intermediate tables; — for the related model |
 | Lazy loading (`$country->comments`) | ✓ | ✓ `get(&country)` |
 | Relation query (`$country->comments()->...`, `paginate`, `chunk`, `cursorPaginate`) | ✓ | ✓ `query(&country)` returns a `Builder<R>` |
 | Eager loading (`with('comments')`, `load('comments')`) | ✓ | ✓ `load(&parents)` → one list per parent; not through laravel-rust's `with` |
-| Eager loading constraints | ✓ | ✓ `load_with(&parents, \|q\| ...)` |
-| Nested eager loads (`with('comments.likes')`) | ✓ | ✓ through laravel-rust: `.query(..)?.with(..)`, or `ModelList::load` on each loaded list |
+| Eager loading constraints | ✓ | ✓ `load_with(&parents, \|q\| ...)`, applied per batch of 1000 parents (100 for a composite key) |
+| Nested eager loads (`with('comments.likes')`) | ✓ | ✓ through laravel-rust: `.query(..)?.with(..)`, or `ModelList::load` on each loaded list (a `with` inside `load_with`'s clauses doesn't run) |
 | `has`, `whereHas`, `doesntHave` | ✓ | ✓ `exists()`, `exists_where(..)`, `!exists()` as conditions |
 | `withCount` | ✓ | ✓ `count()` / `count_where(..)` as an expression to compare, select or order by |
 | Self relations in existence queries | ✓ (hash alias) | ✓ (uncorrelated `in`) |
-| Self relations in counts | ✓ with `HasTableAlias` | ✓ with `Through::alias` |
+| Self relations in counts | ✓ with `HasTableAlias` | ✓ with `Through::alias` on the intermediate table; — when the related model is the parent's (the count fails) |
+| Connection of the parent (`$model->getConnectionName()`) | ✓ | — `connection("name")` on the relation |
 | Soft deletes of the related and intermediate models | ✓ (`SoftDeletes`) | ✓ declared with `soft_deletes()` |
 | `withTrashed()`, `withTrashed('users.deleted_at')` | ✓ | ✓ `with_trashed()`, `with_trashed_columns([..])` |
-| `withIntermediate(Post::class, $columns, 'accessor')` | ✓ (same row) | ✓ `with_intermediate(Post::query)` / `_as` (one more query, whole model); no column list |
+| `withIntermediate(Post::class, $columns, 'accessor')` | ✓ (same row) | ✓ `with_intermediate(Post::query)` / `_as` (one more query, whole model); no column list, nor a table read `from` another |
 | Nested accessors (`'post.user'`) | ✓ | — (flat accessors on `Deep<R>`) |
 | `withPivot('table', $columns, $class, $accessor, $postProcessor)` | ✓ | ✓ `with_pivot` / `with_pivot_as`; `Pivot::get` / `deserialize` instead of a class or post-processor |
 | `withPivot('table')` reading every column | ✓ (schema listing) | — (list the columns) |
@@ -228,12 +231,19 @@ model type, by key; pivot columns come with the related rows.
   `HasManyDeep` can't be a `#[model]` field, a `with(...)`/`has(...)`/`with_count(...)` argument,
   or read the keys of an existing `#[model]` relation. Hence the explicit `load`/`exists`/`count`
   methods, and `FromRelations` steps instead of `Post::comments`.
+- **A model's connection is hidden** (`Model::__connection` is `#[doc(hidden)]`), so a relation
+  can't run on the connection its parent was read from, as PHP's does: it runs on the one its
+  intermediate and related models declare with `#[model(connection)]` (models declaring
+  different ones fail its queries), else the parent model's, else the default. Name another with
+  `HasManyDeep::connection("tenant")`. Every query of the relation, intermediate models
+  included, runs on that one connection.
 - **Rows read outside a model query don't remember their connection.** `FromRow::__read_from` is
   hidden, so models from `load`/`load_deep` (an untyped query, to read `laravel_through_key`)
   write to the default connection. Models from `get`/`query` are read by laravel-rust itself and
   don't have this limit.
 - **No dynamic column values.** `AnyRow::value` is crate-private, so keys are matched as integers
-  or text, and pivot columns read as an integer, a float, text, a boolean or bytes.
+  or text, and pivot columns read as the first of the types laravel-rust decodes that fits
+  (integer, float, text, decimal, boolean, date and time, JSON, bytes).
 - **`#[join_row]` rows can't be decoded from outside** (`JoinRow::__from_row` is hidden), so
   pivots are a `Pivot` map instead of a typed join row.
 - **No `SoftDeletes`.** Soft deletes are declared on the relation.

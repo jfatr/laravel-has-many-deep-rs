@@ -764,3 +764,430 @@ pub async fn unresolvable_keys_fail() -> laravel::Result<()> {
     assert!(morph_on_pivot.get(&country).await.is_err());
     Ok(())
 }
+
+/// Comments that answer `comment`: a relation without intermediate tables whose key,
+/// `comments.parent_id`, is `NULL` on most rows.
+fn replies() -> HasManyDeep<Comment, Comment> {
+    HasManyDeep::new(Comment::query, []).foreign_keys(["parent_id"])
+}
+
+/// `!exists()` (`doesntHave`) keeps the parents without related rows when the first hop's key
+/// holds `NULL`s.
+pub async fn existence_negated_with_null_keys() -> laravel::Result<()> {
+    let answered = Comment::query().filter(replies().exists()).get().await?;
+    assert_eq!(comment_ids(&answered), [34, 35]);
+    let unanswered = Comment::query().filter(!replies().exists()).get().await?;
+    assert_eq!(comment_ids(&unanswered), [31, 32, 33, 36, 37]);
+    Ok(())
+}
+
+/// A count of an ordered relation leaves the order out of its subquery, which PostgreSQL rejects
+/// in an aggregate.
+pub async fn count_of_ordered_relation() -> laravel::Result<()> {
+    let countries = Country::query()
+        .filter(
+            Country::comments()
+                .order_by(Comment::id.desc())
+                .count()
+                .ge(1),
+        )
+        .get()
+        .await?;
+    assert_eq!(sorted(&countries, |country| country.id), [1, 2]);
+    Ok(())
+}
+
+/// A correlated subquery can't tell the parent from a table of the same name, so `count` refuses
+/// such a relation instead of counting every parent's rows.
+pub async fn count_through_parent_table_fails() -> laravel::Result<()> {
+    let panic = std::panic::catch_unwind(|| User::players().count()).unwrap_err();
+    let message = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(message.contains("`users`"), "{message}");
+    Ok(())
+}
+
+/// Composite keys without columns, which would join on nothing, fail the query.
+pub async fn empty_composite_keys_fail() -> laravel::Result<()> {
+    let empty = || Key::from(CompositeKey::new(Vec::<String>::new()));
+    let employee = find(Employee::query, 131).await?;
+    let first = HasManyDeep::<Employee, Project>::new(Project::query, [Through::model::<Task>()])
+        .foreign_keys([empty(), "id".into()])
+        .local_keys([empty(), "project_id".into()]);
+    let error = first.get(&employee).await.unwrap_err();
+    assert!(error.to_string().contains("no columns"), "{error}");
+    let project = find(Project::query, 101).await?;
+    let second = Project::employees()
+        .foreign_keys([Key::Default, empty()])
+        .local_keys([Key::Default, empty()]);
+    let error = second.get(&project).await.unwrap_err();
+    assert!(error.to_string().contains("no columns"), "{error}");
+    Ok(())
+}
+
+/// Only intermediate tables take an alias: an aliased related table fails with an error naming
+/// it.
+pub async fn alias_on_related_table_fails() -> laravel::Result<()> {
+    let relation = laravel_has_many_deep::FromRelations::new(Post::query)
+        .has_many(Comment::query)
+        .alias("c")
+        .has_many_deep();
+    let error = relation
+        .get(&find(Post::query, 21).await?)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("`comments`"), "{error}");
+    Ok(())
+}
+
+/// `connection` runs the relation's queries on the named connection.
+pub async fn connection_is_used() -> laravel::Result<()> {
+    let country = find(Country::query, 1).await?;
+    let relation = Country::comments().connection("missing");
+    assert!(relation.get(&country).await.is_err());
+    assert!(relation.load(std::slice::from_ref(&country)).await.is_err());
+    let intermediates = Country::comments()
+        .with_intermediate(Post::query)
+        .connection("missing");
+    assert!(intermediates.get_deep(&country).await.is_err());
+    Ok(())
+}
+
+/// `with_intermediate` of a model read from another table than its query's fails rather than
+/// load other rows.
+pub async fn intermediate_from_other_table_fails() -> laravel::Result<()> {
+    let relation =
+        Country::comments_from_relations_with_custom_through_table().with_intermediate(User::query);
+    let error = relation
+        .get_deep(&find(Country::query, 1).await?)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("`my_users`"), "{error}");
+    Ok(())
+}
+
+/// `HasOneDeep::get_deep` reads one row, with its intermediate model.
+pub async fn has_one_deep_get_deep() -> laravel::Result<()> {
+    let country = find(Country::query, 1).await?;
+    let first = Country::comments()
+        .order_by(Comment::id)
+        .with_intermediate(Post::query)
+        .one()
+        .get_deep(&country)
+        .await?
+        .expect("country 1 has comments");
+    assert_eq!(first.id, 31);
+    assert_eq!(
+        first.intermediate::<Post>("post").map(|post| post.id),
+        Some(21)
+    );
+    let queries = record_queries();
+    take(&queries);
+    Country::comments().one().get_deep(&country).await?;
+    let recorded = take(&queries);
+    assert!(
+        recorded[0].contains("laravel_through_key") && recorded[0].to_lowercase().contains("limit"),
+        "{recorded:#?}"
+    );
+    Ok(())
+}
+
+/// Pivot columns of other types than integers and text read as their text or JSON.
+pub async fn with_pivot_of_typed_columns() -> laravel::Result<()> {
+    let permissions = User::permissions()
+        .with_pivot("role_user", ["expires_at", "weight", "meta"])
+        .get_deep(&find(User::query, 11).await?)
+        .await?;
+    let pivot = permissions[0].pivot("role_user").expect("pivot");
+    let expires_at: String = pivot.get("expires_at")?;
+    assert!(expires_at.starts_with("2026-12-31"), "{expires_at}");
+    let weight = pivot.get::<serde_json::Value>("weight")?.to_string();
+    assert_eq!(
+        weight.trim_matches('"').parse::<f64>().ok(),
+        Some(1.5),
+        "{weight}"
+    );
+    let meta = match pivot.get::<serde_json::Value>("meta")? {
+        // SQLite keeps JSON as text.
+        serde_json::Value::String(text) => serde_json::from_str(&text)?,
+        value => value,
+    };
+    assert_eq!(meta, serde_json::json!({"level": 2}));
+    Ok(())
+}
+
+/// A column of the related model that looks like a `with_pivot` alias is no pivot column.
+pub async fn pivot_like_column_is_ignored() -> laravel::Result<()> {
+    let permissions = Country::permissions()
+        .with_pivot("role_user", ["role_id"])
+        .get_deep(&find(Country::query, 1).await?)
+        .await?;
+    let pivot = permissions[0].pivot("role_user").expect("pivot");
+    assert_eq!(pivot.columns().len(), 1);
+    assert_eq!(pivot.get::<i64>("role_id")?, 61);
+    Ok(())
+}
+
+/// A composite key's eager load of more parents than one expression can hold.
+pub async fn composite_eager_loading_of_many_parents() -> laravel::Result<()> {
+    let employee = find(Employee::query, 131).await?;
+    let mut employees = vec![employee.clone()];
+    for shift in 1..=1000 {
+        let mut other = employee.clone();
+        other.team_id += 1000 + shift;
+        employees.push(other);
+    }
+    let projects = Employee::projects().load(&employees).await?;
+    assert_eq!(projects.len(), 1001);
+    assert_eq!(sorted(&projects[0], |project| project.id), [101, 102]);
+    assert!(projects[1..].iter().all(Vec::is_empty));
+    Ok(())
+}
+
+/// Intermediate models with uuid keys, which PostgreSQL compares as `uuid`, not text.
+pub async fn intermediate_with_uuid_key() -> laravel::Result<()> {
+    let items = Country::locker_items()
+        .with_intermediate(Locker::query)
+        .get_deep(&find(Country::query, 1).await?)
+        .await?;
+    let mut lockers: Vec<(i64, String)> = items
+        .iter()
+        .map(|item| {
+            let locker = item.intermediate::<Locker>("locker").expect("locker");
+            (item.id, locker.id.to_string())
+        })
+        .collect();
+    lockers.sort();
+    assert_eq!(
+        lockers,
+        [(151, LOCKERS[0].to_owned()), (152, LOCKERS[1].to_owned())]
+    );
+    Ok(())
+}
+
+/// The relation's connection reaches the intermediate models' query, over the connection their
+/// query function names.
+pub async fn connection_reaches_intermediates() -> laravel::Result<()> {
+    let connection = db::default_connection()?.name().to_owned();
+    let comments = Country::comments()
+        .with_intermediate(|| Post::query().connection("missing"))
+        .connection(connection)
+        .get_deep(&find(Country::query, 1).await?)
+        .await?;
+    assert!(!comments.is_empty());
+    assert!(
+        comments
+            .iter()
+            .all(|comment| comment.intermediate::<Post>("post").is_some())
+    );
+    Ok(())
+}
+
+/// Relations on two connections joined together fail their queries.
+pub async fn conflicting_connections_fail() -> laravel::Result<()> {
+    let country = find(Country::query, 1).await?;
+    let posts = HasManyDeep::<Country, Post>::new(Post::query, [users()]).connection("first");
+    let comments = HasManyDeep::<Post, Comment>::new(Comment::query, []).connection("second");
+    let error = posts.concat(&comments).get(&country).await.unwrap_err();
+    assert!(
+        error.to_string().contains("`first` and `second`"),
+        "{error}"
+    );
+    let chained = laravel_has_many_deep::FromRelations::new(Country::query)
+        .deep(&posts)
+        .deep(&comments)
+        .has_many_deep();
+    assert!(chained.get(&country).await.is_err());
+    // A subquery runs on the outer query's connection, so `exists` and `count` don't panic.
+    let joined = posts.concat(&comments);
+    let countries = Country::query()
+        .filter(joined.exists())
+        .filter(joined.count().ge(1))
+        .get()
+        .await?;
+    assert_eq!(sorted(&countries, |country| country.id), [1, 2]);
+    Ok(())
+}
+
+/// The relation runs on the connection its intermediate and related models declare, which must
+/// agree, else on its parent model's; `connection` overrides them.
+pub async fn declared_connections_are_used() -> laravel::Result<()> {
+    let country = find(Country::query, 1).await?;
+    let default = db::default_connection()?.name().to_owned();
+    let expected = comment_ids(&Country::comments().get(&country).await?);
+    let keys = ["country_id", "user_id", "post_id"];
+    let through_missing = || {
+        HasManyDeep::<Country, Comment>::new(
+            Comment::query,
+            [users(), Through::model::<MissingPost>()],
+        )
+        .foreign_keys(keys)
+        .soft_deletes()
+    };
+    // An intermediate model's connection reaches the related rows and the intermediate models.
+    let error = through_missing().get(&country).await.unwrap_err();
+    assert!(error.to_string().contains("missing"), "{error}");
+    let intermediates = through_missing().with_intermediate(MissingPost::query);
+    assert!(intermediates.get_deep(&country).await.is_err());
+    let comments = intermediates
+        .connection(default.clone())
+        .get_deep(&country)
+        .await?;
+    assert_eq!(sorted(&comments, |comment| comment.id), expected);
+    assert!(comments.iter().all(|comment| {
+        comment
+            .intermediate::<MissingPost>("missing_post")
+            .is_some()
+    }));
+    // Models that declare different connections fail, until `connection` names one.
+    let conflict = HasManyDeep::<Country, OtherComment>::new(
+        OtherComment::query,
+        [users(), Through::model::<MissingPost>()],
+    )
+    .foreign_keys(keys);
+    let error = conflict.get(&country).await.unwrap_err();
+    assert!(
+        error.to_string().contains("`missing` and `other`"),
+        "{error}"
+    );
+    assert_eq!(
+        conflict
+            .connection(default.clone())
+            .get(&country)
+            .await?
+            .len(),
+        expected.len() + 1,
+        "the soft-deleted comment is read without `soft_deletes`"
+    );
+    // The related model's connection wins over the parent's.
+    let parent = MissingCountry::query()
+        .connection(default.clone())
+        .find_or_fail(1)
+        .await?;
+    let related_other = HasManyDeep::<MissingCountry, OtherComment>::new(
+        OtherComment::query,
+        [users(), Through::model::<Post>()],
+    )
+    .foreign_keys(keys);
+    let error = related_other.get(&parent).await.unwrap_err();
+    assert!(error.to_string().contains("other"), "{error}");
+    // Without declarations below it, the parent's connection is used.
+    let from_parent = HasManyDeep::<MissingCountry, Comment>::new(
+        Comment::query,
+        [users(), Through::model::<Post>()],
+    )
+    .foreign_keys(keys)
+    .soft_deletes();
+    let error = from_parent.get(&parent).await.unwrap_err();
+    assert!(error.to_string().contains("missing"), "{error}");
+    let comments = from_parent.connection(default).get(&parent).await?;
+    assert_eq!(comment_ids(&comments), expected);
+    // `exists` and `count` run as subqueries on the outer query's connection.
+    let countries = Country::query()
+        .filter(through_missing().exists())
+        .filter(through_missing().count().ge(1))
+        .get()
+        .await?;
+    assert_eq!(sorted(&countries, |country| country.id), [1, 2]);
+    Ok(())
+}
+
+/// A related model reached through more intermediate models than one query reads loads them
+/// once, not once per batch.
+pub async fn intermediates_of_one_related_model_read_once() -> laravel::Result<()> {
+    let users: Vec<Values> = (1000..=2000)
+        .map(|id| {
+            Values::new()
+                .set("id", id)
+                .set("country_id", 1)
+                .set("team_id", 0)
+        })
+        .collect();
+    db::table("users").insert(users).await?;
+    let post = find(Post::query, 21).await?;
+    let posts: Vec<Post> = (1000..=2000)
+        .map(|user_id| {
+            let mut other = post.clone();
+            other.user_id = user_id;
+            other
+        })
+        .collect();
+    let country = HasManyDeep::<Post, Country>::new(Country::query, [Through::model::<User>()])
+        .foreign_keys(["id", "id"])
+        .local_keys(["user_id", "country_id"])
+        .with_intermediate(User::query);
+    let queries = record_queries();
+    take(&queries);
+    let countries = country.load_deep(&posts).await;
+    let recorded = take(&queries);
+    db::table("users")
+        .filter(col("id").ge(1000))
+        .delete()
+        .await?;
+    let countries = countries?;
+    assert!(countries.iter().zip(&posts).all(|(countries, post)| {
+        countries.len() == 1
+            && countries[0]
+                .intermediate::<User>("user")
+                .map(|user| user.id)
+                == Some(post.user_id)
+    }));
+    let intermediate = recorded
+        .iter()
+        .filter(|sql| !sql.contains("laravel_through_key"))
+        .count();
+    assert_eq!(intermediate, 1, "{recorded:#?}");
+    Ok(())
+}
+
+/// MySQL's unsigned keys above `i64::MAX` match their related rows in an eager load. Only MySQL
+/// has unsigned columns that hold them.
+pub async fn unsigned_keys_above_i64() -> laravel::Result<()> {
+    if !matches!(
+        db::default_connection()?.driver(),
+        db::Driver::MySql | db::Driver::MariaDb
+    ) {
+        return Ok(());
+    }
+    let key = u64::try_from(i64::MAX)? + 1;
+    db::table("vaults")
+        .insert(db::Values::new().set("id", key))
+        .await?;
+    db::table("vault_items")
+        .insert(db::Values::new().set("id", 161).set("vault_id", key))
+        .await?;
+    let vaults = Vault::query().get().await?;
+    let items = HasManyDeep::<Vault, VaultItem>::new(VaultItem::query, [])
+        .load(&vaults)
+        .await?;
+    assert_eq!(sorted(&items[0], |item| item.id), [161]);
+    Ok(())
+}
+
+/// Intermediate models of a relation whose clauses name a table that only the query function
+/// joins, read once however many related rows share them.
+pub async fn intermediates_of_joined_query_function() -> laravel::Result<()> {
+    let liked = HasManyDeep::<Country, Comment>::new(
+        || Comment::query().join("likes", col("likes.likeable_id").eq(col("comments.id"))),
+        [users(), Through::model::<Post>()],
+    )
+    .filter(col("likes.likeable_type").eq("comment"))
+    .with_intermediate(Post::query);
+    let country = find(Country::query, 1).await?;
+    let queries = record_queries();
+    take(&queries);
+    let comments = liked.get_deep(&country).await?;
+    let recorded = take(&queries);
+    let mut posts: Vec<(i64, Option<i64>)> = comments
+        .iter()
+        .map(|comment| {
+            (
+                comment.id,
+                comment.intermediate::<Post>("post").map(|post| post.id),
+            )
+        })
+        .collect();
+    posts.sort_unstable();
+    assert_eq!(posts, [(31, Some(21)), (32, Some(22))]);
+    assert_eq!(recorded.len(), 2, "{recorded:#?}");
+    Ok(())
+}

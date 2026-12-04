@@ -21,11 +21,58 @@ use crate::{Deep, Query};
 
 /// The most parent keys one eager-loading query binds, as laravel-rust's own eager loads.
 const CHUNK: usize = 1000;
+/// The most parent keys one eager-loading query of a composite key binds: each key is an `or`
+/// of `and` groups, and SQLite caps an expression's depth at 1000.
+const COMPOSITE_CHUNK: usize = 100;
 
 type Loaded = Vec<(Option<MatchKey>, Arc<dyn Any + Send + Sync>)>;
 type LoadFuture = Pin<Box<dyn Future<Output = laravel::Result<Loaded>> + Send>>;
-/// Loads the intermediate models whose keys are the given values.
-pub(crate) type IntermediateLoader = Arc<dyn Fn(Vec<Value<'static>>) -> LoadFuture + Send + Sync>;
+/// Loads the intermediate models whose keys the given subquery selects, on the given connection.
+pub(crate) type IntermediateLoader =
+    Arc<dyn Fn(Builder, Option<String>) -> LoadFuture + Send + Sync>;
+
+/// The connection a deep relation's queries run on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Connection {
+    /// The related model's own.
+    #[default]
+    Default,
+    Named(String),
+    /// Relations on two connections joined together, which no query can read.
+    Conflict(String, String),
+}
+
+impl Connection {
+    /// The connection of two relations joined together: the one that names one, and a conflict
+    /// when both name different ones.
+    pub(crate) fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Conflict(first, second), _) | (_, Self::Conflict(first, second)) => {
+                Self::Conflict(first, second)
+            }
+            (Self::Default, other) => other,
+            (this, Self::Default) => this,
+            (Self::Named(first), Self::Named(second)) if first == second => Self::Named(first),
+            (Self::Named(first), Self::Named(second)) => Self::Conflict(first, second),
+        }
+    }
+
+    /// The named connection, or an error for a conflict.
+    fn name(&self) -> laravel::Result<Option<&str>> {
+        match self {
+            Self::Default => Ok(None),
+            Self::Named(name) => Ok(Some(name)),
+            Self::Conflict(first, second) => Err(conflict(first, second)),
+        }
+    }
+}
+
+/// The error of a relation whose tables are on the connections `first` and `second`.
+fn conflict(first: &str, second: &str) -> laravel::Error {
+    laravel::Error::msg(format!(
+        "the deep relation joins relations on the connections `{first}` and `{second}`"
+    ))
+}
 
 /// A relation from a far parent `P` to related models `R` across any number of intermediate
 /// tables, as the PHP package's `HasManyDeep`.
@@ -81,6 +128,8 @@ pub struct HasManyDeep<P, R> {
     pub(crate) spec: Spec,
     pub(crate) query: Query<R>,
     pub(crate) loaders: Vec<IntermediateLoader>,
+    /// The connection every query of the relation runs on.
+    pub(crate) connection: Connection,
     _parent: PhantomData<fn() -> P>,
 }
 
@@ -90,6 +139,7 @@ impl<P, R> Clone for HasManyDeep<P, R> {
             spec: self.spec.clone(),
             query: self.query,
             loaders: self.loaders.clone(),
+            connection: self.connection.clone(),
             _parent: PhantomData,
         }
     }
@@ -104,6 +154,7 @@ impl<P, R> fmt::Debug for HasManyDeep<P, R> {
             .field("related", &self.spec.related.table)
             .field("foreign_keys", &self.spec.foreign)
             .field("local_keys", &self.spec.local)
+            .field("connection", &self.connection)
             .finish_non_exhaustive()
     }
 }
@@ -117,17 +168,40 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
             spec: Spec::new::<P, R>(through.into_iter().collect()),
             query: related,
             loaders: Vec::new(),
+            connection: Connection::Default,
             _parent: PhantomData,
         }
     }
 
-    pub(crate) fn from_spec(spec: Spec, query: Query<R>) -> Self {
+    pub(crate) fn from_spec(spec: Spec, query: Query<R>, connection: Connection) -> Self {
         Self {
             spec,
             query,
             loaders: Vec::new(),
+            connection,
             _parent: PhantomData,
         }
+    }
+
+    /// Runs every query of the relation on the connection `name`, as the PHP relation inherits
+    /// its parent's connection.
+    ///
+    /// laravel-rust 0.2 doesn't expose the connection a model was read from, so without this the
+    /// relation runs on the connection its intermediate and related models declare with
+    /// `#[model(connection)]`, else on the one the parent model declares, else on the default,
+    /// whatever connection the parent came from. Its related rows, intermediate models and their
+    /// subqueries all run on that one connection; models that declare different ones fail the
+    /// relation's queries until this names one. A connection set in
+    /// [`load_with`](Self::load_with)'s clauses reaches the related rows but not the intermediate
+    /// models; set it here instead.
+    ///
+    /// Relations joined with [`concat`](Self::concat) or `FromRelations::deep` keep the connection
+    /// that one of them names; when they name different ones, the relation's queries fail until
+    /// this sets one.
+    #[must_use]
+    pub fn connection(mut self, name: impl Into<String>) -> Self {
+        self.connection = Connection::Named(name.into());
+        self
     }
 
     /// Sets the foreign keys, one per hop, as the PHP package's `$foreignKeys`: key `i` is on the
@@ -244,7 +318,8 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
     /// related model, under its snake case name, as `withIntermediate(Post::class)`. The deep
     /// results ([`get_deep`](Self::get_deep), [`load_deep`](Self::load_deep)) hold them.
     ///
-    /// The model is read with one more query, by key, for all the related models at once.
+    /// The model is read with one more query for all the related models at once, by the keys a
+    /// subquery of the relation selects, on the relation's [connection](Self::connection).
     #[must_use]
     pub fn with_intermediate<I: Model>(self, intermediate: Query<I>) -> Self {
         self.with_intermediate_as(intermediate, snake_case(I::META.name))
@@ -259,10 +334,11 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
     ) -> Self {
         self.spec.intermediates.push(IntermediateModel {
             model: I::META.name,
+            table: I::META.table,
             accessor: accessor.into(),
         });
-        self.loaders.push(Arc::new(move |values| {
-            load_intermediates(intermediate, values)
+        self.loaders.push(Arc::new(move |keys, connection| {
+            load_intermediates(intermediate, keys, connection)
         }));
         self
     }
@@ -276,6 +352,7 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
             spec: self.spec.reverse(),
             query: parent,
             loaders: Vec::new(),
+            connection: self.connection.clone(),
             _parent: PhantomData,
         }
     }
@@ -283,12 +360,14 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
     /// This relation followed by `next`, from the related model on, as concatenating deep
     /// relations with `hasManyDeepFromRelations`. The related model's table becomes an
     /// intermediate table. Both relations' clauses apply; pivots and intermediate models don't.
+    /// The connection is the one either relation names: see [`connection`](Self::connection).
     #[must_use]
     pub fn concat<S: Model>(&self, next: &HasManyDeep<R, S>) -> HasManyDeep<P, S> {
         HasManyDeep {
             spec: self.spec.concat(&next.spec),
             query: next.query,
             loaders: Vec::new(),
+            connection: self.connection.clone().merge(next.connection.clone()),
             _parent: PhantomData,
         }
     }
@@ -303,6 +382,8 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
     ///
     /// It's a query of the related model like any other, so it gets, paginates, counts, eager
     /// loads (`with`) and filters as usual. Filter the intermediate tables by qualified columns.
+    /// It runs on the related model's connection unless [`connection`](Self::connection) names
+    /// another.
     ///
     /// # Errors
     ///
@@ -311,7 +392,7 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
     pub fn query(&self, parent: &P) -> laravel::Result<Builder<R>> {
         let hop = self.spec.first_hop()?;
         let values = Spec::parent_values(parent, &hop)?;
-        let mut query = self.spec.join((self.query)())?;
+        let mut query = self.spec.join(self.start()?)?;
         if values.iter().any(|value| match_key(value).is_none()) {
             // A `NULL` key relates to nothing, as `where post_id = NULL`.
             return Ok(query.filter(col(&hop.through[0]).is_in(Vec::<Value<'static>>::new())));
@@ -359,6 +440,13 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
     /// [`load`](Self::load) with clauses for the related query, as
     /// `with(['comments' => fn ($query) => ...])`.
     ///
+    /// The rows are read with their parents' keys beside them, so eager loads (`with`) set in
+    /// `clauses` don't run: load nested relations on each list with laravel-rust's
+    /// `ModelList::load`.
+    ///
+    /// `clauses` apply to each query of a batch of parents, 1000 per query for a single key and
+    /// 100 for a composite key, so a `limit` in them limits each batch, not the whole load.
+    ///
     /// # Errors
     ///
     /// Returns the same errors as [`load_deep`](Self::load_deep).
@@ -385,7 +473,9 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
         self.eager(parents, |query| query).await
     }
 
-    /// [`load_deep`](Self::load_deep) with clauses for the related query.
+    /// [`load_deep`](Self::load_deep) with clauses for the related query. Eager loads (`with`) in
+    /// `clauses` don't run, and the clauses apply per batch of parents, as in
+    /// [`load_with`](Self::load_with).
     ///
     /// # Errors
     ///
@@ -450,10 +540,48 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
         expect(self.counting(condition.into_condition()))
     }
 
+    /// The related model's query, on the relation's connection.
+    fn start(&self) -> laravel::Result<Builder<R>> {
+        let query = (self.query)();
+        Ok(match self.resolved_connection()? {
+            Some(name) => query.connection(name),
+            None => query,
+        })
+    }
+
+    /// The one connection every query of the relation runs on: the one
+    /// [`connection`](Self::connection) names; else the one the intermediate and related models
+    /// declare (`#[model(connection)]`), which must agree; else the parent model's, as
+    /// laravel-rust's own relations fall back to it; else none, the default.
+    fn resolved_connection(&self) -> laravel::Result<Option<String>> {
+        if let Some(name) = self.connection.name()? {
+            return Ok(Some(name.to_owned()));
+        }
+        let mut declared: Option<&str> = None;
+        for table in self.spec.through.iter().chain([&self.spec.related]) {
+            match (declared, table.connection) {
+                (Some(first), Some(second)) if first != second => {
+                    return Err(conflict(first, second));
+                }
+                (None, Some(name)) => declared = Some(name),
+                _ => {}
+            }
+        }
+        Ok(declared.or(self.spec.parent.connection).map(str::to_owned))
+    }
+
     /// The relation's query of every parent, without the first hop's link to a parent.
-    fn related(&self, condition: Option<Condition>) -> laravel::Result<(FirstHop, Builder<R>)> {
+    ///
+    /// `query` is the related model's query to start from: [`start`](Self::start) for a query the
+    /// relation runs, the bare query function for a subquery, which runs on the outer query's
+    /// connection.
+    fn related(
+        &self,
+        query: Builder<R>,
+        condition: Option<Condition>,
+    ) -> laravel::Result<(FirstHop, Builder<R>)> {
         let hop = self.spec.first_hop()?;
-        let mut query = self.spec.join((self.query)())?;
+        let mut query = self.spec.join(query)?;
         if let Some(condition) = condition {
             query = query.filter(condition);
         }
@@ -461,20 +589,49 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
     }
 
     fn existence(&self, condition: Option<Condition>) -> laravel::Result<Condition> {
-        let (hop, query) = self.related(condition)?;
+        let (hop, query) = self.related((self.query)(), condition)?;
+        let query = query.unordered();
         if let ([through], [parent]) = (&hop.through[..], &hop.parent[..]) {
-            let keys = query.select_column(col(through));
-            return Ok(col(self.spec.parent.qualify(parent)).is_in(keys));
+            // No `NULL` on either side, so that the negation (`doesntHave`) is true for a parent
+            // without related rows, as the PHP package's `not exists`.
+            let keys = query
+                .filter(col(through).is_not_null())
+                .select_column(col(through));
+            let parent = self.spec.parent.qualify(parent);
+            return Ok(col(&parent).is_not_null() & col(&parent).is_in(keys));
         }
+        self.correlatable()?;
         Ok(db::exists(query.filter(self.correlation(&hop))))
     }
 
     fn counting(&self, condition: Option<Condition>) -> laravel::Result<Expr> {
-        let (hop, query) = self.related(condition)?;
+        let (hop, query) = self.related((self.query)(), condition)?;
+        self.correlatable()?;
         let query = query
+            .unordered()
             .filter(self.correlation(&hop))
             .select_column(col("*").count());
         Ok(db::expr(query))
+    }
+
+    /// An error when a table of the relation has the far parent's name, which would shadow the
+    /// outer query's parent in a correlated subquery.
+    fn correlatable(&self) -> laravel::Result<()> {
+        let parent = self.spec.parent.qualifier();
+        if let Some(table) = self
+            .spec
+            .through
+            .iter()
+            .chain([&self.spec.related])
+            .find(|table| table.qualifier() == parent)
+        {
+            return Err(laravel::Error::msg(format!(
+                "the deep relation joins `{}` without an alias, which a correlated subquery can't \
+                 tell from its parent `{parent}`; alias the intermediate table",
+                table.table
+            )));
+        }
+        Ok(())
     }
 
     /// The first hop's columns equal to the outer query's parent columns.
@@ -494,7 +651,7 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
         parents: &[P],
         clauses: impl FnOnce(Builder<R>) -> Builder<R>,
     ) -> laravel::Result<Vec<Vec<Deep<R>>>> {
-        let (hop, query) = self.related(None)?;
+        let (hop, query) = self.related(self.start()?, None)?;
         let query = clauses(query);
 
         let mut parent_keys = Vec::with_capacity(parents.len());
@@ -514,7 +671,12 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
         let selections = self.selections(&hop)?;
         let all_columns = col(format!("{}.*", self.spec.related.table));
         let mut rows: Vec<DeepRow<R>> = Vec::new();
-        for chunk in values.chunks(CHUNK) {
+        let size = if hop.through.len() == 1 {
+            CHUNK
+        } else {
+            COMPOSITE_CHUNK
+        };
+        for chunk in values.chunks(size) {
             let condition = if let [through] = &hop.through[..] {
                 col(through).is_in(
                     chunk
@@ -575,12 +737,71 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
                     .push(col(table.qualify(column)).alias(format!("{PIVOT}{index}_{position}")));
             }
         }
-        for (index, intermediate) in self.spec.intermediates.iter().enumerate() {
-            let table = self.spec.intermediate_table(intermediate.model)?;
-            let key = table.key.as_deref().unwrap_or("id");
-            selections.push(col(table.qualify(key)).alias(format!("{INTERMEDIATE}{index}")));
+        for (index, key) in self.intermediate_keys()?.into_iter().enumerate() {
+            selections.push(col(key).alias(format!("{INTERMEDIATE}{index}")));
         }
         Ok(selections)
+    }
+
+    /// Per `with_intermediate` model, the subqueries of its keys, one per 1000 of them: the
+    /// relation's tables joined from the related table, filtered by the key of one related row
+    /// read per intermediate model, each related row at most once, so each model is read once, the database compares its key in
+    /// its own type, and only the rows read count, whatever the query function or the clauses
+    /// limit or order. The definition's clauses are left out: the rows read already met them.
+    fn intermediate_subqueries(&self, rows: &[DeepRow<R>]) -> laravel::Result<Vec<Vec<Builder>>> {
+        let related_key = R::META.key.name();
+        let related_column = self.spec.related.qualify(related_key);
+        let tables = self
+            .spec
+            .join_tables(db::table(self.spec.related.table.clone()))?
+            .unordered();
+        self.intermediate_keys()?
+            .into_iter()
+            .enumerate()
+            .map(|(index, column)| {
+                let alias = format!("{INTERMEDIATE}{index}");
+                let mut seen = HashSet::new();
+                let mut related = HashSet::new();
+                let mut representatives: Vec<Value<'static>> = Vec::new();
+                for row in rows {
+                    let carried = row
+                        .intermediates
+                        .iter()
+                        .find(|(name, _)| *name == alias)
+                        .and_then(|(_, key)| key.clone());
+                    if let Some(key) = carried
+                        && seen.insert(key)
+                    {
+                        // A related row already read selects every intermediate model it joins.
+                        let value = column_value(&row.model, related_key)?;
+                        if match_key(&value).is_none_or(|key| related.insert(key)) {
+                            representatives.push(value);
+                        }
+                    }
+                }
+                Ok(representatives
+                    .chunks(CHUNK)
+                    .map(|chunk| {
+                        tables
+                            .clone()
+                            .filter(col(&related_column).is_in(chunk.to_vec()))
+                            .select([col(&column)])
+                    })
+                    .collect())
+            })
+            .collect()
+    }
+
+    /// The qualified key column of each `with_intermediate` model.
+    fn intermediate_keys(&self) -> laravel::Result<Vec<String>> {
+        self.spec
+            .intermediates
+            .iter()
+            .map(|intermediate| {
+                let table = self.spec.intermediate_table(intermediate)?;
+                Ok(table.qualify(table.key.as_deref().unwrap_or("id")))
+            })
+            .collect()
     }
 
     /// The related models of `rows` with their pivots and intermediate models, each with the
@@ -589,33 +810,24 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
         &self,
         rows: Vec<DeepRow<R>>,
     ) -> laravel::Result<Vec<(Option<Vec<MatchKey>>, Deep<R>)>> {
-        let mut intermediates: Vec<HashMap<MatchKey, Arc<dyn Any + Send + Sync>>> = Vec::new();
-        for (index, loader) in self.loaders.iter().enumerate() {
-            let alias = format!("{INTERMEDIATE}{index}");
-            let mut keys: Vec<MatchKey> = rows
+        let mut intermediates: Vec<HashMap<MatchKey, Arc<dyn Any + Send + Sync>>> =
+            vec![HashMap::new(); self.loaders.len()];
+        if !self.loaders.is_empty() {
+            let connection = self.resolved_connection()?;
+            for ((loader, models), subqueries) in self
+                .loaders
                 .iter()
-                .flat_map(|row| row.intermediates.iter())
-                .filter(|(name, _)| *name == alias)
-                .filter_map(|(_, key)| key.clone())
-                .collect();
-            keys.sort();
-            keys.dedup();
-            let mut models = HashMap::new();
-            for chunk in keys.chunks(CHUNK) {
-                let values: Vec<Value<'static>> = chunk
-                    .iter()
-                    .map(|key: &MatchKey| match key {
-                        MatchKey::Integer(value) => Value::BigInteger(Some(*value)),
-                        MatchKey::Text(value) => Value::Text(Some(value.clone().into())),
-                    })
-                    .collect();
-                for (key, model) in loader(values).await? {
-                    if let Some(key) = key {
-                        models.insert(key, model);
+                .zip(&mut intermediates)
+                .zip(self.intermediate_subqueries(&rows)?)
+            {
+                for keys in subqueries {
+                    for (key, model) in loader(keys, connection.clone()).await? {
+                        if let Some(key) = key {
+                            models.insert(key, model);
+                        }
                     }
                 }
             }
-            intermediates.push(models);
         }
 
         Ok(rows
@@ -633,12 +845,15 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
                                 position.parse::<usize>().ok()?,
                             ))
                         })
+                        && let Some(pivot) = self.spec.pivots.get(index)
+                        && let Some(column) = pivot.columns.get(position)
                     {
-                        let pivot = &self.spec.pivots[index];
+                        // A column of the related model that only looks like an alias of ours
+                        // maps to no pivot column and is skipped.
                         pivots
                             .entry(pivot.accessor.clone())
                             .or_default()
-                            .insert(pivot.columns[position].clone(), value);
+                            .insert(column.clone(), value);
                     }
                 }
                 let mut found = BTreeMap::new();
@@ -649,11 +864,11 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
                     else {
                         continue;
                     };
-                    if let Some(model) = key.and_then(|key| intermediates[index].get(&key)) {
-                        found.insert(
-                            self.spec.intermediates[index].accessor.clone(),
-                            Arc::clone(model),
-                        );
+                    if let (Some(models), Some(intermediate)) =
+                        (intermediates.get(index), self.spec.intermediates.get(index))
+                        && let Some(model) = key.and_then(|key| models.get(&key))
+                    {
+                        found.insert(intermediate.accessor.clone(), Arc::clone(model));
                     }
                 }
                 (
@@ -684,13 +899,18 @@ fn expect<T>(result: laravel::Result<T>) -> T {
     result.unwrap_or_else(|error| panic!("invalid deep relation: {error}"))
 }
 
-/// Loads the models `I` whose key is one of `values`, each with its key.
-fn load_intermediates<I: Model>(query: Query<I>, values: Vec<Value<'static>>) -> LoadFuture {
+/// Loads the models `I` whose key `keys` selects, on `connection` when given, each with its key.
+fn load_intermediates<I: Model>(
+    query: Query<I>,
+    keys: Builder,
+    connection: Option<String>,
+) -> LoadFuture {
     Box::pin(async move {
-        let models: Vec<I> = query()
-            .filter(I::META.key.expr().is_in(values))
-            .get()
-            .await?;
+        let mut query = query();
+        if let Some(name) = connection {
+            query = query.connection(name);
+        }
+        let models: Vec<I> = query.filter(I::META.key.expr().is_in(keys)).get().await?;
         models
             .into_iter()
             .map(|model| {
@@ -741,6 +961,13 @@ impl<P: Model, R: Model> HasOneDeep<P, R> {
         }
     }
 
+    /// Runs every query of the relation on the connection `name`: see
+    /// [`HasManyDeep::connection`].
+    #[must_use]
+    pub fn connection(self, name: impl Into<String>) -> Self {
+        self.map(|many| many.connection(name))
+    }
+
     /// The same relation returning every related model.
     #[must_use]
     pub fn many(self) -> HasManyDeep<P, R> {
@@ -777,7 +1004,11 @@ impl<P: Model, R: Model> HasOneDeep<P, R> {
     ///
     /// Returns the same errors as [`HasManyDeep::load_deep`].
     pub async fn get_deep(&self, parent: &P) -> laravel::Result<Option<Deep<R>>> {
-        Ok(self.many.get_deep(parent).await?.into_iter().next())
+        let mut loaded = self
+            .many
+            .eager(std::slice::from_ref(parent), |query| query.limit(1))
+            .await?;
+        Ok(loaded.pop().and_then(|models| models.into_iter().next()))
     }
 
     /// The related model of each of `parents`, in the parents' order: the first of each parent's
@@ -790,7 +1021,8 @@ impl<P: Model, R: Model> HasOneDeep<P, R> {
         self.load_with(parents, |query| query).await
     }
 
-    /// [`load`](Self::load) with clauses for the related query.
+    /// [`load`](Self::load) with clauses for the related query, which apply per batch of parents
+    /// as in [`HasManyDeep::load_with`].
     ///
     /// # Errors
     ///
