@@ -12,7 +12,7 @@ permissions, tag → `taggables` → posts → comments.
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "0.2", features = ["database-sqlite"] }
-laravel-has-many-deep = { git = "https://github.com/jfatr/laravel-has-many-deep-rs" }
+laravel-has-many-deep-rs = { git = "https://github.com/jfatr/laravel-has-many-deep-rs" }
 ```
 
 Requires Rust 1.99 and laravel-rust 0.2. The dependency on laravel-rust is a caret requirement,

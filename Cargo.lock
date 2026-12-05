@@ -1599,7 +1599,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "laravel-has-many-deep"
+name = "laravel-has-many-deep-rs"
 version = "0.1.0"
 dependencies = [
  "laravel-rust",
