@@ -186,7 +186,7 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
     /// Runs every query of the relation on the connection `name`, as the PHP relation inherits
     /// its parent's connection.
     ///
-    /// laravel-rust 0.2 doesn't expose the connection a model was read from, so without this the
+    /// laravel-rust 0.3 doesn't expose the connection a model was read from, so without this the
     /// relation runs on the connection its intermediate and related models declare with
     /// `#[model(connection)]`, else on the one the parent model declares, else on the default,
     /// whatever connection the parent came from. Its related rows, intermediate models and their
