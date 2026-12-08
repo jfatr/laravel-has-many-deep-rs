@@ -11,12 +11,12 @@ permissions, tag → `taggables` → posts → comments.
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.2", features = ["database-sqlite"] }
+laravel = { package = "laravel-rust", version = "0.3", features = ["database-sqlite"] }
 laravel-has-many-deep-rs = { git = "https://github.com/jfatr/laravel-has-many-deep-rs" }
 ```
 
-Requires Rust 1.99 and laravel-rust 0.2. The dependency on laravel-rust is a caret requirement,
-so it combines with any 0.2.x application, and the crate only uses laravel-rust's public API
+Requires Rust 1.99 and laravel-rust 0.3. The dependency on laravel-rust is a caret requirement,
+so it combines with any 0.3.x application, and the crate only uses laravel-rust's public API
 (no `#[doc(hidden)]` item, no `laravel-rust-database` internals). The crate's
 `database-sqlite` (default), `database-postgres` and `database-mysql` features only matter when
 it is built on its own; an application already picks its driver on its own `laravel` dependency.
@@ -222,7 +222,7 @@ columns come with the related rows.
 | Polymorphic local key on the far parent | — | — |
 | IDE helper hook, `getThroughParents` & co. | ✓ | — |
 
-### What laravel-rust 0.2's public API leaves out
+### What laravel-rust 0.3's public API leaves out
 
 - **No generic query start.** Only `#[model]`'s inherent `Model::query()` starts a model query
   (`laravel::model::__query` is hidden), so relations take `Comment::query` where PHP takes
@@ -241,7 +241,7 @@ columns come with the related rows.
   hidden, so models from `load`/`load_deep` (an untyped query, to read `laravel_through_key`)
   write to the default connection. Models from `get`/`query` are read by laravel-rust itself and
   don't have this limit.
-- **No dynamic column values.** `AnyRow::value` is crate-private, so keys are matched as integers
+- **No dynamic column values.** `Row::value` is crate-private, so keys are matched as integers
   or text, and pivot columns read as the first of the types laravel-rust decodes that fits
   (integer, float, text, decimal, boolean, date and time, JSON, bytes).
 - **`#[join_row]` rows can't be decoded from outside** (`JoinRow::__from_row` is hidden), so

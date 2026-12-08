@@ -7,7 +7,7 @@ use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
-use laravel::db::{AnyRow, Decode, FromRow, Value};
+use laravel::db::{Decode, FromRow, Row, Value};
 use laravel::model::Model;
 use laravel::numeric::Decimal;
 use laravel::time::Timestamp;
@@ -39,7 +39,7 @@ pub(crate) enum MatchKey {
 }
 
 impl Decode for MatchKey {
-    fn decode(row: &AnyRow, index: usize) -> laravel::Result<Self> {
+    fn decode(row: &Row, index: usize) -> laravel::Result<Self> {
         // An unsigned key above `i64::MAX` reads as its decimal text, as `match_key` gives it.
         i64::decode(row, index)
             .map(Self::Integer)
@@ -104,7 +104,7 @@ impl PivotValue {
 impl Decode for PivotValue {
     const NULLABLE: bool = true;
 
-    fn decode(row: &AnyRow, index: usize) -> laravel::Result<Self> {
+    fn decode(row: &Row, index: usize) -> laravel::Result<Self> {
         if let Ok(value) = Option::<i64>::decode(row, index) {
             return Ok(Self(value.map_or(serde_json::Value::Null, Into::into)));
         }
@@ -154,7 +154,7 @@ pub(crate) struct DeepRow<R> {
 }
 
 impl<R: Model> FromRow for DeepRow<R> {
-    fn from_row(row: &AnyRow) -> laravel::Result<Self> {
+    fn from_row(row: &Row) -> laravel::Result<Self> {
         let model = R::from_row(row)?;
         let mut through = Vec::new();
         let mut pivots = Vec::new();
