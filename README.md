@@ -66,6 +66,10 @@ async fn show(country: &Country) -> laravel::Result<()> {
     let countries = Country::all().await?;
     let per_country: Vec<Vec<Comment>> = Country::comments().load(&countries).await?;
 
+    // Keep every country, even when no comment matches.
+    let matching = Country::comments().load_where(&countries, Comment::id.gt(100)).await?;
+    let latest = Country::latest_comment().load_where(&countries, Comment::id.gt(100)).await?;
+
     // Country::has('comments') / whereHas / withCount
     let active = Country::query().filter(Country::comments().exists()).get().await?;
     let busy = Country::query().filter(Country::comments().count().ge(10)).get().await?;
@@ -197,7 +201,7 @@ columns come with the related rows.
 | Lazy loading (`$country->comments`) | ✓ | ✓ `get(&country)` |
 | Relation query (`$country->comments()->...`, `paginate`, `chunk`, `cursorPaginate`) | ✓ | ✓ `query(&country)` returns a `Builder<R>` |
 | Eager loading (`with('comments')`, `load('comments')`) | ✓ | ✓ `load(&parents)` → one list per parent; not through laravel-rust's `with` |
-| Eager loading constraints | ✓ | ✓ `load_with(&parents, \|q\| ...)`, applied per batch of 1000 parents (100 for a composite key) |
+| Eager loading constraints | ✓ | ✓ `load_where(&parents, condition)` for one or many, or `load_with(&parents, \|q\| ...)`, applied per batch of 1000 parents (100 for a composite key) |
 | Nested eager loads (`with('comments.likes')`) | ✓ | ✓ through laravel-rust: `.query(..)?.with(..)`, or `ModelList::load` on each loaded list (a `with` inside `load_with`'s clauses doesn't run) |
 | `has`, `whereHas`, `doesntHave` | ✓ | ✓ `exists()`, `exists_where(..)`, `!exists()` as conditions |
 | `withCount` | ✓ | ✓ `count()` / `count_where(..)` as an expression to compare, select or order by |
