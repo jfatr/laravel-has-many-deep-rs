@@ -437,6 +437,21 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
         self.load_with(parents, |query| query).await
     }
 
+    /// Load only matching rows, keeping a result slot for every parent, as in
+    /// Laravel's filtered eager loads. The condition applies to this call only.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`load_with`](Self::load_with).
+    pub async fn load_where(
+        &self,
+        parents: &[P],
+        condition: impl IntoCondition,
+    ) -> laravel::Result<Vec<Vec<R>>> {
+        self.load_with(parents, |query| query.filter(condition))
+            .await
+    }
+
     /// [`load`](Self::load) with clauses for the related query, as
     /// `with(['comments' => fn ($query) => ...])`.
     ///
@@ -654,18 +669,22 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
         let (hop, query) = self.related(self.start()?, None)?;
         let query = clauses(query);
 
-        let mut parent_keys = Vec::with_capacity(parents.len());
-        let mut values: Vec<Vec<Value<'static>>> = Vec::new();
-        let mut seen = HashSet::new();
-        for parent in parents {
+        // Route each result directly to the first parent with this key. Only
+        // repeated parents need a copy of the assembled models and pivots.
+        let mut first = HashMap::with_capacity(parents.len());
+        let mut duplicates = Vec::new();
+        let mut values = Vec::new();
+        for (index, parent) in parents.iter().enumerate() {
             let parent_values = Spec::parent_values(parent, &hop)?;
             let key: Option<Vec<MatchKey>> = parent_values.iter().map(match_key).collect();
-            if let Some(key) = &key
-                && seen.insert(key.clone())
-            {
-                values.push(parent_values);
+            if let Some(key) = key {
+                let owner = *first.entry(key).or_insert(index);
+                if owner == index {
+                    values.push(parent_values);
+                } else {
+                    duplicates.push((index, owner));
+                }
             }
-            parent_keys.push(key);
         }
 
         let selections = self.selections(&hop)?;
@@ -702,23 +721,17 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
             rows.extend(chunk_query.get::<DeepRow<R>>().await?);
         }
 
-        let deep = self.assemble(rows).await?;
-        let mut dictionary: HashMap<Vec<MatchKey>, Vec<usize>> = HashMap::new();
-        for (index, (key, _)) in deep.iter().enumerate() {
-            if let Some(key) = key {
-                dictionary.entry(key.clone()).or_default().push(index);
+        let mut groups = vec![Vec::new(); parents.len()];
+        for (key, model) in self.assemble(rows).await? {
+            if let Some(owner) = key.as_ref().and_then(|key| first.get(key)) {
+                groups[*owner].push(model);
             }
         }
-        Ok(parent_keys
-            .iter()
-            .map(|key| {
-                key.as_ref()
-                    .and_then(|key| dictionary.get(key))
-                    .map_or_else(Vec::new, |indexes| {
-                        indexes.iter().map(|&index| deep[index].1.clone()).collect()
-                    })
-            })
-            .collect())
+        for (index, owner) in duplicates {
+            let (earlier, current) = groups.split_at_mut(index);
+            current[0].clone_from(&earlier[owner]);
+        }
+        Ok(groups)
     }
 
     /// The columns an eager load reads beside the related model's: the parent's key, the pivot
@@ -1019,6 +1032,21 @@ impl<P: Model, R: Model> HasOneDeep<P, R> {
     /// Returns the same errors as [`HasManyDeep::load_deep`].
     pub async fn load(&self, parents: &[P]) -> laravel::Result<Vec<Option<R>>> {
         self.load_with(parents, |query| query).await
+    }
+
+    /// Load only matching rows, keeping a result slot for every parent, as in
+    /// Laravel's filtered eager loads. The condition applies to this call only.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`load_with`](Self::load_with).
+    pub async fn load_where(
+        &self,
+        parents: &[P],
+        condition: impl IntoCondition,
+    ) -> laravel::Result<Vec<Option<R>>> {
+        self.load_with(parents, |query| query.filter(condition))
+            .await
     }
 
     /// [`load`](Self::load) with clauses for the related query, which apply per batch of parents

@@ -181,6 +181,45 @@ pub async fn eager_loading_with_constraints() -> laravel::Result<()> {
     Ok(())
 }
 
+/// A constrained load preserves duplicate parents and empty slots.
+pub async fn filtered_eager_load_preserves_parent_slots() -> laravel::Result<()> {
+    let countries = Country::query().order_by(Country::id).get().await?;
+    let parents = [
+        countries[1].clone(),
+        countries[0].clone(),
+        countries[1].clone(),
+        countries[2].clone(),
+    ];
+    let relation = Country::comments();
+    let queries = record_queries();
+    take(&queries);
+    let mut groups = relation.load_where(&parents, Comment::id.eq(35)).await?;
+    assert_eq!(take(&queries).len(), 1);
+    assert_eq!(
+        groups
+            .iter()
+            .map(|group| comment_ids(group))
+            .collect::<Vec<_>>(),
+        [vec![35], vec![], vec![35], vec![]]
+    );
+    groups[0].clear();
+    assert_eq!(comment_ids(&groups[2]), [35]);
+    let one = Country::comment()
+        .load_where(&parents, Comment::id.eq(35))
+        .await?;
+    assert_eq!(
+        one.iter()
+            .map(|item| item.as_ref().map(|row| row.id))
+            .collect::<Vec<_>>(),
+        [Some(35), None, Some(35), None]
+    );
+    assert_eq!(
+        comment_ids(&relation.load(&parents).await?[0]),
+        [34, 35, 36]
+    );
+    Ok(())
+}
+
 /// An eager load runs one query for all the parents, with the parent's key beside each row.
 pub async fn eager_loading_runs_one_query() -> laravel::Result<()> {
     let countries = Country::query().order_by(Country::id).get().await?;

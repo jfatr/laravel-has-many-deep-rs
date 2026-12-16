@@ -702,6 +702,7 @@ macro_rules! scenario_tests {
             eager_loading_with_trailing_morph_many,
             eager_loading_with_morphed_by_many,
             eager_loading_with_constraints,
+            filtered_eager_load_preserves_parent_slots,
             eager_loading_runs_one_query,
             existence_query,
             existence_query_with_condition,
