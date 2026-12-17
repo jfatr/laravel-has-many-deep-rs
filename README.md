@@ -11,12 +11,13 @@ permissions, tag → `taggables` → posts → comments.
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.3", features = ["database-sqlite"] }
-laravel-has-many-deep-rs = { git = "https://github.com/jfatr/laravel-has-many-deep-rs" }
+laravel = { package = "laravel-rust", version = "0.4", features = ["database-sqlite"] }
+laravel-has-many-deep-rs = "0.3"
 ```
 
-Requires Rust 1.99 and laravel-rust 0.3. The dependency on laravel-rust is a caret requirement,
-so it combines with any 0.3.x application, and the crate only uses laravel-rust's public API
+Requires Rust 1.99 and laravel-rust 0.4. An application still on laravel-rust 0.3 stays on
+`laravel-has-many-deep-rs = "0.2"` (0.2.1 on crates.io). The dependency on laravel-rust is a caret
+requirement, so it combines with any 0.4.x application, and the crate only uses laravel-rust's public API
 (no `#[doc(hidden)]` item, no `laravel-rust-database` internals). The crate's
 `database-sqlite` (default), `database-postgres` and `database-mysql` features only matter when
 it is built on its own; an application already picks its driver on its own `laravel` dependency.
@@ -226,7 +227,7 @@ columns come with the related rows.
 | Polymorphic local key on the far parent | — | — |
 | IDE helper hook, `getThroughParents` & co. | ✓ | — |
 
-### What laravel-rust 0.3's public API leaves out
+### What laravel-rust 0.4's public API leaves out
 
 - **No generic query start.** Only `#[model]`'s inherent `Model::query()` starts a model query
   (`laravel::model::__query` is hidden), so relations take `Comment::query` where PHP takes
@@ -234,19 +235,26 @@ columns come with the related rows.
 - **Relations are closed.** `Relation`, `AnyRelation` and `Definition` are `#[doc(hidden)]`, so a
   `HasManyDeep` can't be a `#[model]` field, a `with(...)`/`has(...)`/`with_count(...)` argument,
   or read the keys of an existing `#[model]` relation. Hence the explicit `load`/`exists`/`count`
-  methods, and `FromRelations` steps instead of `Post::comments`.
+  methods, and `FromRelations` steps instead of `Post::comments`. laravel-rust 0.4's
+  `with_where`, `with_required` and `load_where` take `#[model]` relations too, so a deep relation
+  doesn't go through them: `load_where` / `load_with` on the relation filter its eager load, and
+  `filter(relation.exists())` keeps only the parents that have related rows, as `with_required`
+  does.
 - **A model's connection is hidden** (`Model::__connection` is `#[doc(hidden)]`), so a relation
   can't run on the connection its parent was read from, as PHP's does: it runs on the one its
   intermediate and related models declare with `#[model(connection)]` (models declaring
   different ones fail its queries), else the parent model's, else the default. Name another with
   `HasManyDeep::connection("tenant")`. Every query of the relation, intermediate models
-  included, runs on that one connection.
+  included, runs on that one connection. For the same reason `load` reads every parent's rows
+  from that connection, where laravel-rust 0.4's own `load` queries each model's connection.
 - **Rows read outside a model query don't remember their connection.** `FromRow::__read_from` is
   hidden, so models from `load`/`load_deep` (an untyped query, to read `laravel_through_key`)
   write to the default connection. Models from `get`/`query` are read by laravel-rust itself and
   don't have this limit.
 - **No dynamic column values.** `Row::value` is crate-private, so keys are matched as integers
-  or text, and pivot columns read as the first of the types laravel-rust decodes that fits
+  or text (a `Ulid` key as its lowercase text: lowercase ULIDs that laravel-rust 0.3 stored in
+  uppercase, keys and the columns that reference them, as laravel-rust's upgrade guide says, or
+  MySQL finds the rows but `load` can't give them to their parents), and pivot columns read as the first of the types laravel-rust decodes that fits
   (integer, float, text, decimal, boolean, date and time, JSON, bytes).
 - **`#[join_row]` rows can't be decoded from outside** (`JoinRow::__from_row` is hidden), so
   pivots are a `Pivot` map instead of a typed join row.

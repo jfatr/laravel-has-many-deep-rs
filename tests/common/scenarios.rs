@@ -1003,6 +1003,80 @@ pub async fn intermediate_with_uuid_key() -> laravel::Result<()> {
     Ok(())
 }
 
+/// Far parent, intermediate and foreign keys that are ULIDs, which laravel-rust 0.4 binds and
+/// stores in lowercase: written from uppercase text, they match in lazy, eager and existence
+/// queries, and eager loads group the rows by the lowercase key.
+pub async fn ulid_keys() -> laravel::Result<()> {
+    let shelves: [Ulid; 3] = [
+        "01JFK3Z8N4C5V6B7M8Q9R0S1T2".parse()?,
+        "01JFK3Z8N4C5V6B7M8Q9R0S1T3".parse()?,
+        "01JFK3Z8N4C5V6B7M8Q9R0S1T4".parse()?,
+    ];
+    let bins: [Ulid; 3] = [
+        "01JFK40000AAAAAAAAAAAAAAA1".parse()?,
+        "01JFK40000AAAAAAAAAAAAAAA2".parse()?,
+        "01JFK40000AAAAAAAAAAAAAAA3".parse()?,
+    ];
+    for shelf in shelves {
+        db::table("shelves")
+            .insert(db::Values::new().set("id", shelf))
+            .await?;
+    }
+    for (bin, shelf) in [
+        (bins[0], shelves[0]),
+        (bins[1], shelves[0]),
+        (bins[2], shelves[1]),
+    ] {
+        db::table("bins")
+            .insert(db::Values::new().set("id", bin).set("shelf_id", shelf))
+            .await?;
+    }
+    for (id, bin) in [(171, bins[0]), (172, bins[1]), (173, bins[2])] {
+        db::table("bin_items")
+            .insert(db::Values::new().set("id", id).set("bin_id", bin))
+            .await?;
+    }
+
+    let first = Shelf::query().find_or_fail(shelves[0]).await?;
+    assert_eq!(first.id.to_string(), "01jfk3z8n4c5v6b7m8q9r0s1t2");
+    let items = Shelf::bin_items()
+        .with_intermediate(Bin::query)
+        .get_deep(&first)
+        .await?;
+    let mut read: Vec<(i64, String)> = items
+        .iter()
+        .map(|item| {
+            let bin = item.intermediate::<Bin>("bin").expect("bin");
+            (item.id, bin.id.to_string())
+        })
+        .collect();
+    read.sort();
+    assert_eq!(
+        read,
+        [(171, bins[0].to_string()), (172, bins[1].to_string())]
+    );
+
+    let mut parents = Shelf::query().get().await?;
+    parents.sort_by_key(|shelf| shelf.id.to_string());
+    let loaded = Shelf::bin_items().load(&parents).await?;
+    let loaded: Vec<Vec<i64>> = loaded
+        .iter()
+        .map(|items| sorted(items, |item| item.id))
+        .collect();
+    assert_eq!(loaded, [vec![171, 172], vec![173], vec![]]);
+
+    let mut stocked: Vec<String> = Shelf::query()
+        .filter(Shelf::bin_items().exists())
+        .get()
+        .await?
+        .iter()
+        .map(|shelf| shelf.id.to_string())
+        .collect();
+    stocked.sort();
+    assert_eq!(stocked, [shelves[0].to_string(), shelves[1].to_string()]);
+    Ok(())
+}
+
 /// The relation's connection reaches the intermediate models' query, over the connection their
 /// query function names.
 pub async fn connection_reaches_intermediates() -> laravel::Result<()> {
