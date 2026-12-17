@@ -152,5 +152,22 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.id();
             table.ulid("bin_id");
         })
+        .await?;
+    tx.schema()
+        .create("cabinets", |table| {
+            table.id();
+        })
+        .await?;
+    tx.schema()
+        .create("drawers", |table| {
+            table.string("id").primary();
+            table.big_integer("cabinet_id");
+        })
+        .await?;
+    tx.schema()
+        .create("drawer_items", |table| {
+            table.id();
+            table.string("drawer_id");
+        })
         .await
 }

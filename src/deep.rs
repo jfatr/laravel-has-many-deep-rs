@@ -721,9 +721,21 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
             rows.extend(chunk_query.get::<DeepRow<R>>().await?);
         }
 
+        // Which positions of the parents' key are ULIDs: the rows' keys are typed after them.
+        let ulids: Vec<bool> = first
+            .keys()
+            .next()
+            .map_or_else(Vec::new, |key: &Vec<MatchKey>| {
+                key.iter()
+                    .map(|key| matches!(key, MatchKey::Ulid(_)))
+                    .collect()
+            });
         let mut groups = vec![Vec::new(); parents.len()];
         for (key, model) in self.assemble(rows).await? {
-            if let Some(owner) = key.as_ref().and_then(|key| first.get(key)) {
+            if let Some(owner) = key
+                .map(|key| typed_like(key, &ulids))
+                .and_then(|key| first.get(&key))
+            {
                 groups[*owner].push(model);
             }
         }
@@ -843,6 +855,11 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
             }
         }
 
+        // Whether each intermediate model is keyed by a ULID: its rows' keys are typed after it.
+        let ulid_keys: Vec<bool> = intermediates
+            .iter()
+            .map(|models| models.keys().any(|key| matches!(key, MatchKey::Ulid(_))))
+            .collect();
         Ok(rows
             .into_iter()
             .map(|row| {
@@ -879,7 +896,15 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
                     };
                     if let (Some(models), Some(intermediate)) =
                         (intermediates.get(index), self.spec.intermediates.get(index))
-                        && let Some(model) = key.and_then(|key| models.get(&key))
+                        && let Some(model) = key
+                            .map(|key| {
+                                if ulid_keys.get(index) == Some(&true) {
+                                    key.into_ulid()
+                                } else {
+                                    key
+                                }
+                            })
+                            .and_then(|key| models.get(&key))
                     {
                         found.insert(intermediate.accessor.clone(), Arc::clone(model));
                     }
@@ -895,6 +920,14 @@ impl<P: Model, R: Model> HasManyDeep<P, R> {
             })
             .collect())
     }
+}
+
+/// `key`, read from a row, with each position where the parents' key is a ULID typed as one.
+fn typed_like(key: Vec<MatchKey>, ulids: &[bool]) -> Vec<MatchKey> {
+    key.into_iter()
+        .zip(ulids.iter().chain(std::iter::repeat(&false)))
+        .map(|(key, ulid)| if *ulid { key.into_ulid() } else { key })
+        .collect()
 }
 
 /// Sets each key of `keys` that isn't [`Key::Default`] at its position in `target`.
@@ -1098,5 +1131,25 @@ impl<P: Model, R: Model> HasOneDeep<P, R> {
     #[must_use]
     pub fn exists_where(&self, condition: impl IntoCondition) -> Condition {
         self.many.exists_where(condition)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_keys_are_typed_position_by_position() {
+        let upper = || MatchKey::Text("01JFK3Z8N4C5V6B7M8Q9R0S1T2".into());
+        let ulid = || MatchKey::Ulid("01jfk3z8n4c5v6b7m8q9r0s1t2".into());
+        assert_eq!(
+            typed_like(vec![upper(), upper()], &[true, false]),
+            [ulid(), upper()]
+        );
+        assert_eq!(
+            typed_like(vec![upper(), upper()], &[false, true]),
+            [upper(), ulid()]
+        );
+        assert_eq!(typed_like(vec![upper(), upper()], &[]), [upper(), upper()]);
     }
 }

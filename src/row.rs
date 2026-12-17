@@ -4,12 +4,14 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::hash::Hash;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use laravel::db::{Decode, FromRow, Row, Value};
 use laravel::model::Model;
 use laravel::numeric::Decimal;
+use laravel::str::Ulid;
 use laravel::time::Timestamp;
 use laravel::time::civil::{Date, DateTime, Time};
 use serde::de::DeserializeOwned;
@@ -31,16 +33,35 @@ pub(crate) fn through_alias(index: usize) -> String {
 }
 
 /// A key value that a row and a model compare equal by, whatever the column's exact type:
-/// integers as `i64`, everything else as its text.
+/// integers as `i64`, a ULID as its lowercase text, everything else as its text.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum MatchKey {
     Integer(i64),
     Text(String),
+    /// A laravel-rust `Ulid`, in lowercase as laravel-rust writes it. A ULID matches whatever its
+    /// case, as laravel-rust's own relations match it, and never a string key of the same text.
+    Ulid(String),
+}
+
+impl MatchKey {
+    /// This key, read from a row, typed after a model's ULID key it is matched against: text that
+    /// is a ULID in any case, such as the uppercase keys laravel-rust 0.3 stored and MySQL still
+    /// finds, becomes [`MatchKey::Ulid`]. Anything else stays as it is.
+    pub(crate) fn into_ulid(self) -> Self {
+        match self {
+            Self::Text(text) => match text.parse::<Ulid>() {
+                Ok(ulid) => Self::Ulid(ulid.to_string()),
+                Err(_) => Self::Text(text),
+            },
+            other => other,
+        }
+    }
 }
 
 impl Decode for MatchKey {
     fn decode(row: &Row, index: usize) -> laravel::Result<Self> {
         // An unsigned key above `i64::MAX` reads as its decimal text, as `match_key` gives it.
+        // A row doesn't say whether text is a ULID: `into_ulid` types it after the model key.
         i64::decode(row, index)
             .map(Self::Integer)
             .or_else(|_| u64::decode(row, index).map(|value| Self::Text(value.to_string())))
@@ -61,7 +82,7 @@ pub(crate) fn match_key(value: &Value<'_>) -> Option<MatchKey> {
         }
         Value::Text(value) => MatchKey::Text(value.as_deref()?.to_owned()),
         Value::Uuid(value) => MatchKey::Text((*value)?.to_string()),
-        Value::Ulid(value) => MatchKey::Text((*value)?.to_string()),
+        Value::Ulid(value) => MatchKey::Ulid((*value)?.to_string()),
         other => {
             // Not one of laravel-rust's key types: compare by its debug text, which a NULL of any
             // type spells with `None`.
@@ -322,6 +343,29 @@ mod tests {
             match_key(&Value::Text(Some("a".into()))),
             Some(MatchKey::Text("a".into()))
         );
+    }
+
+    #[test]
+    fn ulids_match_whatever_their_case_and_only_ulids() {
+        let ulid: Ulid = "01JFK3Z8N4C5V6B7M8Q9R0S1T2".parse().unwrap();
+        let lowercase = "01jfk3z8n4c5v6b7m8q9r0s1t2";
+        assert_eq!(
+            match_key(&Value::Ulid(Some(ulid))),
+            Some(MatchKey::Ulid(lowercase.into()))
+        );
+        assert_ne!(
+            match_key(&Value::Ulid(Some(ulid))),
+            match_key(&Value::Text(Some(lowercase.into())))
+        );
+        assert_eq!(
+            MatchKey::Text("01JFK3Z8N4C5V6B7M8Q9R0S1T2".into()).into_ulid(),
+            MatchKey::Ulid(lowercase.into())
+        );
+        assert_eq!(
+            MatchKey::Text("ABC".into()).into_ulid(),
+            MatchKey::Text("ABC".into())
+        );
+        assert_eq!(MatchKey::Integer(5).into_ulid(), MatchKey::Integer(5));
     }
 
     #[test]

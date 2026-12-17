@@ -69,6 +69,31 @@ impl Shelf {
 }
 
 #[model]
+pub struct Cabinet {
+    pub id: i64,
+}
+
+/// Keyed by a plain string, which may look like a ULID.
+#[model]
+pub struct Drawer {
+    pub id: String,
+    pub cabinet_id: i64,
+}
+
+#[model]
+pub struct DrawerItem {
+    pub id: i64,
+    pub drawer_id: String,
+}
+
+impl Cabinet {
+    /// Cabinet -> drawers (string keys) -> drawer items.
+    pub fn drawer_items() -> HasManyDeep<Cabinet, DrawerItem> {
+        HasManyDeep::new(DrawerItem::query, [Through::model::<Drawer>()])
+    }
+}
+
+#[model]
 pub struct User {
     pub id: i64,
     pub country_id: i64,
@@ -786,6 +811,8 @@ macro_rules! scenario_tests {
             composite_eager_loading_of_many_parents,
             intermediate_with_uuid_key,
             ulid_keys,
+            uppercase_ulid_rows,
+            case_distinct_string_keys,
             connection_reaches_intermediates,
             conflicting_connections_fail,
             declared_connections_are_used,

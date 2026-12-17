@@ -252,9 +252,9 @@ columns come with the related rows.
   write to the default connection. Models from `get`/`query` are read by laravel-rust itself and
   don't have this limit.
 - **No dynamic column values.** `Row::value` is crate-private, so keys are matched as integers
-  or text (a `Ulid` key as its lowercase text: lowercase ULIDs that laravel-rust 0.3 stored in
-  uppercase, keys and the columns that reference them, as laravel-rust's upgrade guide says, or
-  MySQL finds the rows but `load` can't give them to their parents), and pivot columns read as the first of the types laravel-rust decodes that fits
+  or text (a `Ulid` key whatever its case, as laravel-rust's own relations match it, so the
+  uppercase ULIDs laravel-rust 0.3 stored still load on MySQL; PostgreSQL and SQLite no longer
+  find them, and laravel-rust's upgrade guide asks to lowercase them there), and pivot columns read as the first of the types laravel-rust decodes that fits
   (integer, float, text, decimal, boolean, date and time, JSON, bytes).
 - **`#[join_row]` rows can't be decoded from outside** (`JoinRow::__from_row` is hidden), so
   pivots are a `Pivot` map instead of a typed join row.
