@@ -12,7 +12,7 @@ use laravel::Application;
 use laravel::db::{self, Values, col};
 use laravel::model::model;
 use laravel::numeric::Decimal;
-use laravel::str::Uuid;
+use laravel::str::{Ulid, Uuid};
 use laravel::time::Timestamp;
 use laravel_has_many_deep::{CompositeKey, FromRelations, HasManyDeep, HasOneDeep, Key, Through};
 
@@ -42,6 +42,55 @@ pub struct Vault {
 pub struct VaultItem {
     pub id: i64,
     pub vault_id: u64,
+}
+
+#[model]
+pub struct Shelf {
+    pub id: Ulid,
+}
+
+#[model]
+pub struct Bin {
+    pub id: Ulid,
+    pub shelf_id: Ulid,
+}
+
+#[model]
+pub struct BinItem {
+    pub id: i64,
+    pub bin_id: Ulid,
+}
+
+impl Shelf {
+    /// Shelf -> bins -> bin items, every key a ULID.
+    pub fn bin_items() -> HasManyDeep<Shelf, BinItem> {
+        HasManyDeep::new(BinItem::query, [Through::model::<Bin>()])
+    }
+}
+
+#[model]
+pub struct Cabinet {
+    pub id: i64,
+}
+
+/// Keyed by a plain string, which may look like a ULID.
+#[model]
+pub struct Drawer {
+    pub id: String,
+    pub cabinet_id: i64,
+}
+
+#[model]
+pub struct DrawerItem {
+    pub id: i64,
+    pub drawer_id: String,
+}
+
+impl Cabinet {
+    /// Cabinet -> drawers (string keys) -> drawer items.
+    pub fn drawer_items() -> HasManyDeep<Cabinet, DrawerItem> {
+        HasManyDeep::new(DrawerItem::query, [Through::model::<Drawer>()])
+    }
 }
 
 #[model]
@@ -761,6 +810,9 @@ macro_rules! scenario_tests {
             pivot_like_column_is_ignored,
             composite_eager_loading_of_many_parents,
             intermediate_with_uuid_key,
+            ulid_keys,
+            uppercase_ulid_rows,
+            case_distinct_string_keys,
             connection_reaches_intermediates,
             conflicting_connections_fail,
             declared_connections_are_used,

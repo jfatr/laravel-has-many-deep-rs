@@ -1003,6 +1003,178 @@ pub async fn intermediate_with_uuid_key() -> laravel::Result<()> {
     Ok(())
 }
 
+/// Far parent, intermediate and foreign keys that are ULIDs, which laravel-rust 0.4 binds and
+/// stores in lowercase: written from uppercase text, they match in `get` and `query` (the
+/// database compares them), in `get_deep` and `load` (grouped by the lowercase key, with their
+/// intermediate models) and in `exists`.
+pub async fn ulid_keys() -> laravel::Result<()> {
+    let shelves: [Ulid; 3] = [
+        "01JFK3Z8N4C5V6B7M8Q9R0S1T2".parse()?,
+        "01JFK3Z8N4C5V6B7M8Q9R0S1T3".parse()?,
+        "01JFK3Z8N4C5V6B7M8Q9R0S1T4".parse()?,
+    ];
+    let bins: [Ulid; 3] = [
+        "01JFK40000AAAAAAAAAAAAAAA1".parse()?,
+        "01JFK40000AAAAAAAAAAAAAAA2".parse()?,
+        "01JFK40000AAAAAAAAAAAAAAA3".parse()?,
+    ];
+    for shelf in shelves {
+        db::table("shelves")
+            .insert(db::Values::new().set("id", shelf))
+            .await?;
+    }
+    for (bin, shelf) in [
+        (bins[0], shelves[0]),
+        (bins[1], shelves[0]),
+        (bins[2], shelves[1]),
+    ] {
+        db::table("bins")
+            .insert(db::Values::new().set("id", bin).set("shelf_id", shelf))
+            .await?;
+    }
+    for (id, bin) in [(171, bins[0]), (172, bins[1]), (173, bins[2])] {
+        db::table("bin_items")
+            .insert(db::Values::new().set("id", id).set("bin_id", bin))
+            .await?;
+    }
+
+    let first = Shelf::query().find_or_fail(shelves[0]).await?;
+    assert_eq!(first.id.to_string(), "01jfk3z8n4c5v6b7m8q9r0s1t2");
+    let lazy = Shelf::bin_items().get(&first).await?;
+    assert_eq!(sorted(&lazy, |item| item.id), [171, 172]);
+    let queried = Shelf::bin_items().query(&first)?.get().await?;
+    assert_eq!(sorted(&queried, |item| item.id), [171, 172]);
+    let items = Shelf::bin_items()
+        .with_intermediate(Bin::query)
+        .get_deep(&first)
+        .await?;
+    let mut read: Vec<(i64, String)> = items
+        .iter()
+        .map(|item| {
+            let bin = item.intermediate::<Bin>("bin").expect("bin");
+            (item.id, bin.id.to_string())
+        })
+        .collect();
+    read.sort();
+    assert_eq!(
+        read,
+        [(171, bins[0].to_string()), (172, bins[1].to_string())]
+    );
+
+    let mut parents = Shelf::query().get().await?;
+    parents.sort_by_key(|shelf| shelf.id.to_string());
+    let loaded = Shelf::bin_items().load(&parents).await?;
+    let loaded: Vec<Vec<i64>> = loaded
+        .iter()
+        .map(|items| sorted(items, |item| item.id))
+        .collect();
+    assert_eq!(loaded, [vec![171, 172], vec![173], vec![]]);
+
+    let mut stocked: Vec<String> = Shelf::query()
+        .filter(Shelf::bin_items().exists())
+        .get()
+        .await?
+        .iter()
+        .map(|shelf| shelf.id.to_string())
+        .collect();
+    stocked.sort();
+    assert_eq!(stocked, [shelves[0].to_string(), shelves[1].to_string()]);
+    Ok(())
+}
+
+/// ULID keys that laravel-rust 0.3 stored in uppercase. MySQL compares them without case, so
+/// the lowercase keys laravel-rust 0.4 binds still find the rows, and eager loads give the rows
+/// and their intermediate models to their parents, as laravel-rust's own relations do.
+/// PostgreSQL and SQLite compare text by case and don't find them: there laravel-rust's upgrade
+/// guide asks to lowercase the stored keys.
+pub async fn uppercase_ulid_rows() -> laravel::Result<()> {
+    if !matches!(
+        db::default_connection()?.driver(),
+        db::Driver::MySql | db::Driver::MariaDb
+    ) {
+        return Ok(());
+    }
+    let shelves = ["01JFK5000000000000000000S1", "01JFK5000000000000000000S2"];
+    let bins = ["01JFK5000000000000000000B1", "01JFK5000000000000000000B2"];
+    for shelf in shelves {
+        db::table("shelves")
+            .insert(db::Values::new().set("id", shelf))
+            .await?;
+    }
+    for (bin, shelf) in bins.into_iter().zip(shelves) {
+        db::table("bins")
+            .insert(db::Values::new().set("id", bin).set("shelf_id", shelf))
+            .await?;
+    }
+    for (id, bin) in [(181, bins[0]), (182, bins[1])] {
+        db::table("bin_items")
+            .insert(db::Values::new().set("id", id).set("bin_id", bin))
+            .await?;
+    }
+
+    let mut parents = Shelf::query()
+        .filter(Shelf::id.is_in([shelves[0].parse::<Ulid>()?, shelves[1].parse::<Ulid>()?]))
+        .get()
+        .await?;
+    parents.sort_by_key(|shelf| shelf.id.to_string());
+    let loaded = Shelf::bin_items().load(&parents).await?;
+    let loaded: Vec<Vec<i64>> = loaded
+        .iter()
+        .map(|items| sorted(items, |item| item.id))
+        .collect();
+    assert_eq!(loaded, [vec![181], vec![182]]);
+
+    let items = Shelf::bin_items()
+        .with_intermediate(Bin::query)
+        .get_deep(&parents[0])
+        .await?;
+    let bin = items[0].intermediate::<Bin>("bin").expect("bin");
+    assert_eq!(bin.id.to_string(), bins[0].to_lowercase());
+    Ok(())
+}
+
+/// String keys that only look like ULIDs match by their exact text: a related row whose
+/// intermediate model the query function leaves out gets none, not the model whose key is the
+/// same text in lowercase. MySQL's collation can't hold both keys in one unique column.
+pub async fn case_distinct_string_keys() -> laravel::Result<()> {
+    const UPPERCASE: &str = "01JFK3Z8N4C5V6B7M8Q9R0S1T2";
+    const LOWERCASE: &str = "01jfk3z8n4c5v6b7m8q9r0s1t2";
+    if matches!(
+        db::default_connection()?.driver(),
+        db::Driver::MySql | db::Driver::MariaDb
+    ) {
+        return Ok(());
+    }
+    db::table("cabinets")
+        .insert(db::Values::new().set("id", 1))
+        .await?;
+    for drawer in [UPPERCASE, LOWERCASE] {
+        db::table("drawers")
+            .insert(db::Values::new().set("id", drawer).set("cabinet_id", 1))
+            .await?;
+    }
+    for (id, drawer) in [(191, UPPERCASE), (192, LOWERCASE)] {
+        db::table("drawer_items")
+            .insert(db::Values::new().set("id", id).set("drawer_id", drawer))
+            .await?;
+    }
+
+    let cabinet = find(Cabinet::query, 1).await?;
+    let mut items: Vec<(i64, Option<String>)> = Cabinet::drawer_items()
+        .with_intermediate(|| Drawer::query().filter(Drawer::id.ne(UPPERCASE)))
+        .get_deep(&cabinet)
+        .await?
+        .iter()
+        .map(|item| {
+            let drawer = item.intermediate::<Drawer>("drawer");
+            (item.id, drawer.map(|drawer| drawer.id.clone()))
+        })
+        .collect();
+    items.sort();
+    assert_eq!(items, [(191, None), (192, Some(LOWERCASE.to_owned()))]);
+    Ok(())
+}
+
 /// The relation's connection reaches the intermediate models' query, over the connection their
 /// query function names.
 pub async fn connection_reaches_intermediates() -> laravel::Result<()> {
