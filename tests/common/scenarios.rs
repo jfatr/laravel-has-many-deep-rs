@@ -2,7 +2,8 @@
 //! (`HasManyDeepTest`, `HasOneDeepTest`, `CompositeKeyTest`, `IntermediateTableTest`,
 //! `ConcatenationTest`, `ReversingTest`), test by test, plus this crate's own.
 
-use laravel::db::{self, col};
+use laravel::ai;
+use laravel::db::{self, Vector, col, values};
 use laravel::model::Model;
 use laravel_has_many_deep::{CompositeKey, HasManyDeep, Key, Through};
 use serde::Deserialize;
@@ -1003,7 +1004,7 @@ pub async fn intermediate_with_uuid_key() -> laravel::Result<()> {
     Ok(())
 }
 
-/// Far parent, intermediate and foreign keys that are ULIDs, which laravel-rust 0.4 binds and
+/// Far parent, intermediate and foreign keys that are ULIDs, which laravel-rust binds and
 /// stores in lowercase: written from uppercase text, they match in `get` and `query` (the
 /// database compares them), in `get_deep` and `load` (grouped by the lowercase key, with their
 /// intermediate models) and in `exists`.
@@ -1083,7 +1084,7 @@ pub async fn ulid_keys() -> laravel::Result<()> {
 }
 
 /// ULID keys that laravel-rust 0.3 stored in uppercase. MySQL compares them without case, so
-/// the lowercase keys laravel-rust 0.4 binds still find the rows, and eager loads give the rows
+/// the lowercase keys laravel-rust binds since 0.4 still find the rows, and eager loads give the rows
 /// and their intermediate models to their parents, as laravel-rust's own relations do.
 /// PostgreSQL and SQLite compare text by case and don't find them: there laravel-rust's upgrade
 /// guide asks to lowercase the stored keys.
@@ -1400,5 +1401,180 @@ pub async fn intermediates_of_joined_query_function() -> laravel::Result<()> {
     posts.sort_unstable();
     assert_eq!(posts, [(31, Some(21)), (32, Some(22))]);
     assert_eq!(recorded.len(), 2, "{recorded:#?}");
+    Ok(())
+}
+
+/// The crate only reads: laravel-rust 0.5 repeats a statement whose connection drops, and a
+/// repeated read changes nothing.
+pub async fn relations_only_read() -> laravel::Result<()> {
+    let countries = Country::query().order_by(Country::id).get().await?;
+    let comments = Country::comments()
+        .with_intermediate(Post::query)
+        .with_pivot("posts", ["published"]);
+    let queries = record_queries();
+    take(&queries);
+    comments.get(&countries[0]).await?;
+    comments.get_deep(&countries[0]).await?;
+    comments.load(&countries).await?;
+    comments.load_deep(&countries).await?;
+    comments.load_where(&countries, Comment::id.gt(31)).await?;
+    Country::comment().get(&countries[0]).await?;
+    Country::comment().get_deep(&countries[0]).await?;
+    Country::comment().load(&countries).await?;
+    Country::query()
+        .filter(comments.exists() & comments.count().ge(1))
+        .get()
+        .await?;
+    let recorded = take(&queries);
+    // One each, and one more for the intermediate models of `get_deep` and the three loads.
+    assert_eq!(recorded.len(), 13, "{recorded:#?}");
+    assert!(
+        recorded.iter().all(|sql| sql.starts_with("select ")),
+        "{recorded:#?}"
+    );
+    Ok(())
+}
+
+const WINE: &str = "Napa Valley wineries";
+const RUST: &str = "Rust web framework";
+const DIMENSIONS: usize = 8;
+
+/// A chapter of a post, with the embedding of its text.
+#[model]
+pub struct Chapter {
+    pub id: i64,
+    pub post_id: i64,
+    pub embedding: Vector,
+}
+
+/// Country -> users -> posts -> chapters.
+fn chapters() -> HasManyDeep<Country, Chapter> {
+    HasManyDeep::new(Chapter::query, [users(), Through::model::<Post>()])
+}
+
+/// The `chapters` table with pgvector, a chapter about wine or Rust in each post, and the fake that
+/// embeds the texts of the searches.
+async fn embedded_chapters() -> laravel::Result<ai::EmbeddingsFake> {
+    let connection = db::default_connection()?;
+    for sql in [
+        "create extension if not exists vector",
+        "create table chapters (id bigint primary key, post_id bigint not null, \
+         embedding vector(8) not null)",
+    ] {
+        connection.query(sql).unprepared().await?;
+    }
+    let chapter = |id: i64, post: i64, text: &str| {
+        let embedding = Vector::from(ai::fake_embedding_for(text, DIMENSIONS).to_vec());
+        values! { id: id, post_id: post, embedding: db::vector(embedding) }
+    };
+    // Posts 21 and 22 are of country 1, 24 of country 2, and 23 of a deleted user.
+    db::table("chapters")
+        .insert([
+            chapter(171, 21, WINE),
+            chapter(172, 22, RUST),
+            chapter(173, 23, WINE),
+            chapter(174, 24, RUST),
+        ])
+        .await?;
+    Ok(ai::fake_embeddings().reply_with(|request| {
+        request
+            .texts()
+            .into_iter()
+            .map(|text| ai::fake_embedding_for(text, DIMENSIONS))
+            .collect::<Vec<_>>()
+    }))
+}
+
+/// laravel-rust 0.5 keeps a text given to `similar_to` or `cosine_distance` out of the SQL and its
+/// bindings until the query runs. It must reach the database from every query of a relation, in
+/// its place among the other bindings. Only PostgreSQL has vectors here, with pgvector.
+pub async fn searches_by_text() -> laravel::Result<()> {
+    if db::default_connection()?.driver() != db::Driver::Postgres {
+        return Ok(());
+    }
+    let fake = embedded_chapters().await?;
+    let ids = |chapters: &[Chapter]| sorted(chapters, |chapter| chapter.id);
+    let per_country = |loaded: &[Vec<Chapter>]| loaded.iter().map(|c| ids(c)).collect::<Vec<_>>();
+    let about = |text: &str| Chapter::embedding.cosine_distance(text).le(0.1);
+    let countries = Country::query().order_by(Country::id).get().await?;
+
+    for (text, first, second) in [(WINE, vec![171], vec![]), (RUST, vec![172], vec![174])] {
+        let expected = [first.clone(), second, vec![]];
+        // Lazy, with the text after the parent's key among the bindings.
+        let found = chapters()
+            .query(&countries[0])?
+            .similar_to(Chapter::embedding, text, 0.9)
+            .get()
+            .await?;
+        assert_eq!(ids(&found), first, "query: {text}");
+        // Eager, with the text before the parents' keys.
+        let loaded = chapters()
+            .load_with(&countries, |query| {
+                query.similar_to(Chapter::embedding, text, 0.9)
+            })
+            .await?;
+        assert_eq!(per_country(&loaded), expected, "load_with: {text}");
+        let loaded = chapters().load_where(&countries, about(text)).await?;
+        assert_eq!(per_country(&loaded), expected, "load_where: {text}");
+        // In the relation's own definition, with the intermediate models' second query.
+        let defined = chapters().filter(about(text));
+        assert_eq!(
+            ids(&defined.get(&countries[0]).await?),
+            first,
+            "get: {text}"
+        );
+        let deep = defined
+            .clone()
+            .with_intermediate(Post::query)
+            .load_deep(&countries)
+            .await?;
+        let posts: Vec<Option<i64>> = deep[0]
+            .iter()
+            .map(|chapter| chapter.intermediate::<Post>("post").map(|post| post.id))
+            .collect();
+        assert_eq!(posts, [Some(first[0] - 150)], "load_deep: {text}");
+        // In subqueries of the parent's query, between other bindings.
+        let having: Vec<i64> = expected
+            .iter()
+            .zip(1..)
+            .filter_map(|(found, id)| (!found.is_empty()).then_some(id))
+            .collect();
+        for condition in [
+            defined.exists(),
+            chapters().exists_where(about(text)),
+            defined.count().ge(1),
+            chapters().count_where(about(text)).ge(1),
+        ] {
+            let found = Country::query()
+                .filter(Country::id.gt(0))
+                .filter(condition)
+                .filter(Country::id.lt(100))
+                .get()
+                .await?;
+            assert_eq!(sorted(&found, |country| country.id), having, "{text}");
+        }
+    }
+
+    // Two texts in one query, each in its place: the search orders by one and filters by another.
+    let nearest = chapters()
+        .query(&countries[0])?
+        .filter(about(WINE) | about(RUST))
+        .order_by(Chapter::embedding.cosine_distance(RUST))
+        .get()
+        .await?;
+    let nearest: Vec<i64> = nearest.iter().map(|chapter| chapter.id).collect();
+    assert_eq!(nearest, [172, 171]);
+    let one = chapters()
+        .order_by(Chapter::embedding.cosine_distance(RUST))
+        .one();
+    assert_eq!(one.get(&countries[0]).await?.map(|c| c.id), Some(172));
+
+    // Building a relation or its conditions embeds nothing. The text is a new one: the framework
+    // caches the others' embeddings.
+    let unused = "Never searched";
+    let _ = chapters().filter(about(unused)).exists();
+    let _ = chapters().query(&countries[0])?.filter(about(unused));
+    fake.assert_generated(|request| request.contains(WINE));
+    fake.assert_not_generated(|request| request.contains(unused));
     Ok(())
 }
