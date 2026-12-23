@@ -729,6 +729,7 @@ pub fn take(queries: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
     std::mem::take(&mut *queries.lock().unwrap())
 }
 
+pub mod lost_connection;
 pub mod scenarios;
 
 /// One test per scenario of [`scenarios`], on the application that `app` returns.
@@ -819,6 +820,8 @@ macro_rules! scenario_tests {
             intermediates_of_one_related_model_read_once,
             unsigned_keys_above_i64,
             intermediates_of_joined_query_function,
+            relations_only_read,
+            searches_by_text,
         );
     };
     ($attributes:tt app = $app:path; $($name:ident),+ $(,)?) => {

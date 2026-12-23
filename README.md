@@ -11,16 +11,17 @@ permissions, tag → `taggables` → posts → comments.
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.4", features = ["database-sqlite"] }
-laravel-has-many-deep-rs = "0.3"
+laravel = { package = "laravel-rust", version = "0.5", features = ["database-sqlite"] }
+laravel-has-many-deep-rs = "0.4"
 ```
 
-Requires Rust 1.99 and laravel-rust 0.4. An application still on laravel-rust 0.3 stays on
-`laravel-has-many-deep-rs = "0.2"` (0.2.1 on crates.io). The dependency on laravel-rust is a caret
-requirement, so it combines with any 0.4.x application, and the crate only uses laravel-rust's public API
-(no `#[doc(hidden)]` item, no `laravel-rust-database` internals). The crate's
-`database-sqlite` (default), `database-postgres` and `database-mysql` features only matter when
-it is built on its own; an application already picks its driver on its own `laravel` dependency.
+Requires Rust 1.99 and laravel-rust 0.5. An application still on laravel-rust 0.4 stays on
+`laravel-has-many-deep-rs = "0.3"`, and one on laravel-rust 0.3 on `"0.2"`. The dependency on
+laravel-rust is a caret requirement, so it combines with any 0.5.x application, and the crate only
+uses laravel-rust's public API (no `#[doc(hidden)]` item, no `laravel-rust-database` internals).
+The crate's `database-sqlite` (default), `database-postgres` and `database-mysql` features only
+matter when it is built on its own; an application already picks its driver on its own `laravel`
+dependency.
 
 ## Example
 
@@ -187,6 +188,13 @@ columns come with the related rows.
   composite leading key uses a correlated `exists`.
 - **Count** (`count`, `count_where`): a correlated `(select count(*) ...)`. When the relation
   passes through the parent's own table, alias that table, as PHP's `HasTableAlias` requires.
+- **Vector searches**: a text given to `similar_to` or `cosine_distance` (laravel-rust's `ai`
+  feature) works in every query of a relation: on `query(..)?`, in `load_with` / `load_where`, in
+  `exists_where` / `count_where` and in the relation's own `filter` / `order_by`. laravel-rust
+  embeds it when the query runs, on the databases whose vectors it supports.
+- **Lost connections**: every query of a relation is a `select`. laravel-rust 0.5 runs one again
+  when its connection drops, which changes nothing in the database. It doesn't repeat cursors or
+  queries inside a transaction: those return the error.
 
 ## Compared with eloquent-has-many-deep (PHP)
 
@@ -227,7 +235,7 @@ columns come with the related rows.
 | Polymorphic local key on the far parent | — | — |
 | IDE helper hook, `getThroughParents` & co. | ✓ | — |
 
-### What laravel-rust 0.4's public API leaves out
+### What laravel-rust 0.5's public API leaves out
 
 - **No generic query start.** Only `#[model]`'s inherent `Model::query()` starts a model query
   (`laravel::model::__query` is hidden), so relations take `Comment::query` where PHP takes
@@ -235,7 +243,7 @@ columns come with the related rows.
 - **Relations are closed.** `Relation`, `AnyRelation` and `Definition` are `#[doc(hidden)]`, so a
   `HasManyDeep` can't be a `#[model]` field, a `with(...)`/`has(...)`/`with_count(...)` argument,
   or read the keys of an existing `#[model]` relation. Hence the explicit `load`/`exists`/`count`
-  methods, and `FromRelations` steps instead of `Post::comments`. laravel-rust 0.4's
+  methods, and `FromRelations` steps instead of `Post::comments`. laravel-rust's
   `with_where`, `with_required` and `load_where` take `#[model]` relations too, so a deep relation
   doesn't go through them: `load_where` / `load_with` on the relation filter its eager load, and
   `filter(relation.exists())` keeps only the parents that have related rows, as `with_required`
@@ -246,7 +254,7 @@ columns come with the related rows.
   different ones fail its queries), else the parent model's, else the default. Name another with
   `HasManyDeep::connection("tenant")`. Every query of the relation, intermediate models
   included, runs on that one connection. For the same reason `load` reads every parent's rows
-  from that connection, where laravel-rust 0.4's own `load` queries each model's connection.
+  from that connection, where laravel-rust's own `load` queries each model's connection.
 - **Rows read outside a model query don't remember their connection.** `FromRow::__read_from` is
   hidden, so models from `load`/`load_deep` (an untyped query, to read `laravel_through_key`)
   write to the default connection. Models from `get`/`query` are read by laravel-rust itself and
@@ -269,7 +277,9 @@ scripts/check
 runs formatting, clippy (pedantic, `-D warnings`), the tests, doctests and docs. The integration
 tests port the PHP package's fixture and test cases (`HasManyDeepTest`, `HasOneDeepTest`,
 `CompositeKeyTest`, `IntermediateTableTest`, `ConcatenationTest`, `ReversingTest`) onto in-memory
-SQLite. The same scenarios run on PostgreSQL and MySQL, ignored unless a server is given:
+SQLite. The same scenarios run on PostgreSQL and MySQL, with a test that drops the connection
+during a deep load, ignored unless a server is given. PostgreSQL needs the pgvector extension, for
+the vector searches:
 
 ```sh
 HAS_MANY_DEEP_TEST_POSTGRES_URL=postgres://postgres:secret@127.0.0.1/has_many_deep \
