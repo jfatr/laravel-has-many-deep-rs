@@ -11,13 +11,15 @@ permissions, tag → `taggables` → posts → comments.
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.5", features = ["database-sqlite"] }
-laravel-has-many-deep-rs = "0.4"
+laravel = { package = "laravel-rust", version = "0.7", features = ["database-sqlite"] }
+laravel-has-many-deep-rs = "0.5"
 ```
 
-Requires Rust 1.99 and laravel-rust 0.5. An application still on laravel-rust 0.4 stays on
+For Laravel Rust 0.5 applications, keep `laravel-has-many-deep-rs` on the 0.4.x series.
+
+Requires Rust 1.99 and laravel-rust 0.7. An application still on laravel-rust 0.4 stays on
 `laravel-has-many-deep-rs = "0.3"`, and one on laravel-rust 0.3 on `"0.2"`. The dependency on
-laravel-rust is a caret requirement, so it combines with any 0.5.x application, and the crate only
+laravel-rust is a caret requirement, so it combines with any 0.7.x application, and the crate only
 uses laravel-rust's public API (no `#[doc(hidden)]` item, no `laravel-rust-database` internals).
 The crate's `database-sqlite` (default), `database-postgres` and `database-mysql` features only
 matter when it is built on its own; an application already picks its driver on its own `laravel`
